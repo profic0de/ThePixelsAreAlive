@@ -5,8 +5,9 @@ ORIG := orig/ThePixelsAreAlive.wasm
 OUT  := build/ThePixelsAreAlive.wasm
 SRC  := src/head.wat $(sort $(wildcard src/part_*.wat)) src/tail.wat
 MODS := $(wildcard mods/*.wat)
-# the mods/ directory itself is a prerequisite so that deleting a mod triggers a rebuild
-$(shell mkdir -p mods)
+# the mods/ and cmods/ directories are prerequisites so that deleting a file triggers a rebuild
+$(shell mkdir -p mods cmods)
+CSRC := $(wildcard cmods/*.c cmods/*.h)
 
 # build, then install the result where the game loads it
 all: $(OUT)
@@ -24,8 +25,21 @@ split: $(ORIG)
 	python3 -I split_wat.py build/full.wat src
 	rm build/full.wat
 
-# src/ + mods/ -> wasm; only reruns when something in src/ or mods/ changed
-$(OUT): $(SRC) $(MODS) mods modtool.py
+# cmods/*.c -> build/cmods/*.wat
+build/cmods.stamp: $(CSRC) $(MODS) cmods mods src/INDEX.txt modtool.py
+	@mkdir -p build
+	python3 -I modtool.py cbuild
+	@touch $@
+
+# make TRACE=1 builds the function tracer (needs cmods/trace.c). The setting is
+# remembered in a file so that changing it triggers a rebuild.
+build/trace.flag: FORCE
+	@mkdir -p build
+	@echo $(TRACE) | cmp -s - $@ || echo $(TRACE) > $@
+FORCE:
+
+# src/ + mods/ + cmods/ -> wasm; only reruns when something changed
+$(OUT): $(SRC) $(MODS) mods build/cmods.stamp build/trace.flag modtool.py
 	@mkdir -p build
 	python3 -I modtool.py build build/all.wat
 	wat2wasm build/all.wat -o $@
@@ -35,6 +49,11 @@ $(OUT): $(SRC) $(MODS) mods modtool.py
 # make fn F=1234  ->  mods/f1234.wat, a copy of function 1234 to edit
 fn:
 	python3 -I modtool.py extract $(F)
+
+# make find str="text"  ->  where the text is stored and which functions use it
+find:
+	@test -n "$$str" || { echo 'usage: make find str="text"'; exit 1; }
+	@python3 -I findstr.py "$$str"
 
 # with no mods the rebuild is byte-identical to the original
 check: $(OUT) $(ORIG)
@@ -48,4 +67,7 @@ git:
 	@git commit -m "$$(date +%d/%-m/%y)"
 	@git push
 
-.PHONY: all split fn check clean git
+run:
+	python3 -m http.server 8080
+
+.PHONY: all split fn find check clean git FORCE run
