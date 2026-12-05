@@ -4,3 +4,4 @@ build/
 *.d
 Build/*.data
 data_out/
+src/
