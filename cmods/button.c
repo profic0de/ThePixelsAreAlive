@@ -1,6 +1,7 @@
 #include "mod.h"
 // Button.Press
 extern void orig9456(int self, int a, int b);
+#if false
 GLOBAL_DECLARE(trace_on);
 
 void f9456(int self, int a, int b) {
@@ -17,9 +18,6 @@ void f9456(int self, int a, int b) {
     s[--i] = 'u';
     s[--i] = 'b';
     log(&s[i]);
-    int on;
-    GLOBAL_GET(trace_on, on);
-    if (v==59051584) GLOBAL_SET(trace_on, !on);
     orig9456(self, a, b);
-    if (v==59051584) GLOBAL_SET(trace_on, on);
 }
+#endif

@@ -12,8 +12,8 @@ void f49435(int self, int a) {
     speeds.length = 4;
 
     speeds.values[0] = 1.0f;
-    speeds.values[1] = 8.0f;
-    speeds.values[2] = 100.0f;
+    speeds.values[1] = 100.0f;
+    speeds.values[2] = 500.0f;
     speeds.values[3] = 0.0f;
 
     int *array = (int *)(self + 16);

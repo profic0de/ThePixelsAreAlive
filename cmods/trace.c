@@ -23,8 +23,12 @@ int f69495(int type, int ev, int user) {      /* key handler */
     const char *key = (const char *)(ev + 76);
     if (type == 2 && key[0] == 'F' && key[1] == '1' && key[2] == '0' && !key[3]) {
         int on;
+        char s[32];
         GLOBAL_GET(trace_on, on);
         GLOBAL_SET(trace_on, !on);
+        if (!on) STR(s, "toggled trace on");
+        else STR(s, "toggled trace off");
+        log(s);
     }
     return orig69495(type, ev, user);
 }
