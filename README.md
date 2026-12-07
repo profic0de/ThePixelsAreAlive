@@ -59,7 +59,7 @@ void f9456(int self, int a, int b) {
 #### Tracer:
 will essentially inject the function `mod_trace` on call of any function, the mod_trace will run ****once**** per function right before it's body gets executed
 
-The tracer will only get called if compiled with.
+The `mod_tracer` call will only get inlined if compiled with:
 ```sh
 make TRACE=1
 ```
