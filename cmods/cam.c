@@ -5,7 +5,7 @@ void f49429(int self, int methodInfo) {
     float oldMaxOrtho = *maxOrtho;
 
     #define PATCHED_MAX_ORTHO 1.0e30f
-    *maxOrtho = 200.0;
+    *maxOrtho = 400.0;
     orig49429(self, methodInfo);
 
     *maxOrtho = oldMaxOrtho;
