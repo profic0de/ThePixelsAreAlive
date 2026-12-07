@@ -1,7 +1,4 @@
 build/
-*.o
-*.a
-*.d
-Build/*.data
-data_out/
+Build/
+TemplateData/
 src/

@@ -46,11 +46,6 @@ $(OUT): $(SRC) $(MODS) mods build/cmods.stamp build/trace.flag modtool.py
 fn:
 	python3 -I modtool.py extract $(F)
 
-# make find str="text"
-find:
-	@test -n "$$str" || { echo 'usage: make find str="text"'; exit 1; }
-	@python3 -I findstr.py "$$str"
-
 check: $(OUT) $(ORIG)
 	cmp $(OUT) $(ORIG) && echo "identical to original"
 

@@ -5,3 +5,15 @@
 
 extern void g393(int msg, int type);
 #define log(msg) g393((int)msg, 3);
+#define STR(buf, lit) __str_cpy((buf), (lit), (int)sizeof(lit) - 1)
+
+static inline void __str_cpy(char *b, const char *s, int n) {
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < n; i++)
+        b[i] = s[i];
+    b[n] = 0;
+}
+
+// *laughing out loud*
+#define true 1
+#define false 0
