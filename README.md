@@ -23,7 +23,8 @@ make split
 ---
 ### Modding:
 ```sh
-# will take the function 1234 to the mods/ folder (in .wat format), also if this file will be modified it will behave like a mod
+# will take the function 1234 to the mods/ folder (in .wat format),
+# also this file will behave like a mod
 make fn F=1234
 ```
 Mods can be written in cmods/ (in .c) there are a few examples.
