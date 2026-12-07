@@ -5,40 +5,36 @@ ORIG := orig/ThePixelsAreAlive.wasm
 OUT  := build/ThePixelsAreAlive.wasm
 SRC  := src/head.wat $(sort $(wildcard src/part_*.wat)) src/tail.wat
 MODS := $(wildcard mods/*.wat)
-# the mods/ and cmods/ directories are prerequisites so that deleting a file triggers a rebuild
+
 $(shell mkdir -p mods cmods)
 CSRC := $(wildcard cmods/*.c cmods/*.h)
 
-# build, then install the result where the game loads it
 all: $(OUT)
 	cp $(OUT) $(WASM)
 
-# the original is saved before anything can overwrite Build/
+# backup the original
 $(ORIG):
 	mkdir -p orig
 	cp $(WASM) $@
 
-# wasm -> editable text, split into src/ (run once; refuses to overwrite src/)
 split: $(ORIG)
 	mkdir -p build
 	wasm2wat $(ORIG) -o build/full.wat
 	python3 -I split_wat.py build/full.wat src
 	rm build/full.wat
 
-# cmods/*.c -> build/cmods/*.wat
+# cmods/*.c
 build/cmods.stamp: $(CSRC) $(MODS) cmods mods src/INDEX.txt modtool.py
 	@mkdir -p build
 	python3 -I modtool.py cbuild
 	@touch $@
 
-# make TRACE=1 builds the function tracer (needs cmods/trace.c). The setting is
-# remembered in a file so that changing it triggers a rebuild.
+# make TRACE=1 builds with the tracer (needs cmods/trace.c)
 build/trace.flag: FORCE
 	@mkdir -p build
 	@echo $(TRACE) | cmp -s - $@ || echo $(TRACE) > $@
 FORCE:
 
-# src/ + mods/ + cmods/ -> wasm; only reruns when something changed
 $(OUT): $(SRC) $(MODS) mods build/cmods.stamp build/trace.flag modtool.py
 	@mkdir -p build
 	python3 -I modtool.py build build/all.wat
@@ -46,16 +42,15 @@ $(OUT): $(SRC) $(MODS) mods build/cmods.stamp build/trace.flag modtool.py
 	rm build/all.wat
 	wasm-validate $@
 
-# make fn F=1234  ->  mods/f1234.wat, a copy of function 1234 to edit
+# make fn F=1234
 fn:
 	python3 -I modtool.py extract $(F)
 
-# make find str="text"  ->  where the text is stored and which functions use it
+# make find str="text"
 find:
 	@test -n "$$str" || { echo 'usage: make find str="text"'; exit 1; }
 	@python3 -I findstr.py "$$str"
 
-# with no mods the rebuild is byte-identical to the original
 check: $(OUT) $(ORIG)
 	cmp $(OUT) $(ORIG) && echo "identical to original"
 
@@ -70,4 +65,34 @@ git:
 run:
 	python3 -m http.server 8080
 
-.PHONY: all split fn find check clean git FORCE run
+BASE := https://html-classic.itch.zone/html/21026653/ThePixelsAreAlive
+
+download:
+	mkdir -p Build TemplateData
+	wget -O index.html $(BASE)/index.html
+	@sed -i '/static.itch.io\/htmlgame.js/d' index.html
+	@if [ -f orig/ThePixelsAreAlive.wasm ]; then \
+		echo "orig/ already exists, leaving Build/ThePixelsAreAlive.wasm alone"; \
+	else \
+		wget --referer=https://wunoumenal.itch.io/ -U "Mozilla/5.0" \
+			-O Build/ThePixelsAreAlive.wasm.br $(BASE)/Build/ThePixelsAreAlive.wasm.br; \
+	fi
+	wget --referer=https://wunoumenal.itch.io/ -U "Mozilla/5.0" \
+		-O Build/ThePixelsAreAlive.loader.js $(BASE)/Build/ThePixelsAreAlive.loader.js
+	wget --referer=https://wunoumenal.itch.io/ -U "Mozilla/5.0" \
+		-O Build/ThePixelsAreAlive.framework.js.br $(BASE)/Build/ThePixelsAreAlive.framework.js.br
+	wget --referer=https://wunoumenal.itch.io/ -U "Mozilla/5.0" \
+		-O Build/ThePixelsAreAlive.data.br $(BASE)/Build/ThePixelsAreAlive.data.br
+	@for f in favicon.ico style.css unity-logo-dark.png unity-logo-light.png \
+			progress-bar-empty-dark.png progress-bar-full-dark.png \
+			progress-bar-empty-light.png progress-bar-full-light.png \
+			webgl-logo.png fullscreen-button.png; do \
+		wget -q --referer=https://wunoumenal.itch.io/ -O TemplateData/$$f $(BASE)/TemplateData/$$f \
+			|| rm -f TemplateData/$$f; \
+	done
+	@for f in Build/*.br; do \
+		if brotli -t "$$f" >/dev/null 2>&1; then brotli -d --rm "$$f"; else mv "$$f" "$${f%.br}"; fi; \
+	done
+	@sed -i 's/\.br"/"/g' index.html
+
+.PHONY: all split fn find check clean git FORCE run download

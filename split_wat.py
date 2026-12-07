@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
-"""Split wasm2wat output into src/head.wat, src/part_NNN.wat..., src/tail.wat.
-
-head.wat  types + imports
-part_*.wat  consecutive functions, ~LIMIT bytes each (never cuts a function)
-tail.wat  table, memory, globals, exports, elem, data, closing paren
-
-Concatenated in that order they are exactly the original wat.
-usage: split_wat.py full.wat src/
-"""
 import re
 import sys
 from pathlib import Path
 
-LIMIT = 4 << 20  # bytes per part
+LIMIT = 4 << 20
 FUNC = re.compile(r"  \(func (?:\$\S+ )?\(;(\d+);\)")
 
 wat, out = Path(sys.argv[1]), Path(sys.argv[2])
@@ -20,7 +11,7 @@ if out.exists() and any(out.iterdir()):
     sys.exit(f"{out}/ is not empty; refusing to overwrite your edits (delete it first)")
 out.mkdir(parents=True, exist_ok=True)
 
-index = []              # (file name, first func, last func)
+index = []
 w = open(out / "head.wat", "w")
 state, size, first, last = "head", 0, 0, 0
 
@@ -39,7 +30,7 @@ with open(wat) as f:
                 w = open(out / f"part_{len(index):03}.wat", "w")
                 state, size, first = "funcs", 0, idx
             last = idx
-        elif state == "funcs" and line.startswith("  ("):  # first non-func field
+        elif state == "funcs" and line.startswith("  ("):
             close_part()
             w = open(out / "tail.wat", "w")
             state = "tail"

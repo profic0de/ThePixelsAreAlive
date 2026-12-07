@@ -1,30 +1,4 @@
 #!/usr/bin/env python3
-"""Per-function mods on top of the split wat in src/.
-
-  modtool.py extract N       copy function N to mods/fN.wat so you can edit it
-  modtool.py cbuild          compile cmods/*.c into build/cmods/ (see below)
-  modtool.py build OUT.wat   src/ + mods/ + build/cmods/ -> one wat file
-
-Mods written in wat:
-  mods/fN.wat      replaces function N (keep its params and result)
-  mods/add_*.wat   new functions, appended after the last one in sorted order
-                   (the first gets index LAST+1, the next LAST+2, ...)
-
-Mods written in C (cmods/*.c, compiled for wasm32 with no libc):
-  int f1234(int a)      replaces game function 1234 (same signature!)
-  g1234(a)              extern: calls game function 1234
-  orig1234(a)           extern: calls the original of your replaced f1234
-  any other function    becomes a new function (mark helpers `static` or
-                        `noinline` as you like)
-  Not allowed: variables in memory (globals, static, string literals), function
-  pointers. Their addresses would collide with the game's own data.
-  The C stack works; it shares the game's stack pointer.
-  Tracing: `make TRACE=1` with cmods/trace.c makes every function call mod_trace(n)
-  the first time it runs (see trace.c).
-  State that survives a call lives in wasm globals (see cmods/mod.h): they are
-  not memory, so they can't collide. Keep a pointer to a g445 (malloc) block in
-  one if you need more than a few numbers.
-"""
 import os
 import re
 import shutil
@@ -92,7 +66,6 @@ def cbuild():
         return
     GEN.mkdir(parents=True)
 
-    # C -> one wasm module with the f<N> functions exported
     objs = []
     for c in srcs:
         o = f"{GEN}/{c.stem}.o"
@@ -153,7 +126,7 @@ def cbuild():
             added.append(idx)
             if name == "mod_trace":  # remembered for TRACE=1 builds
                 (GEN / "trace.idx").write_text(str(target[idx]))
-    hooks = {}  # N -> index of the copy of the original function N
+    hooks = {}
     for name in imports:
         if m := re.fullmatch(r"orig(\d+)", name):
             if f"f{m[1]}" not in exports:
@@ -179,7 +152,6 @@ def cbuild():
         for line in lines[1:]:
             if re.search(r"call_indirect|ref\.func|memory\.init|data\.drop|table\.", line):
                 sys.exit(f"C mod uses something unsupported: {line.strip()}")
-            # \b..\b so that a last instruction like "call 1)" is remapped too
             line = re.sub(r"\b(global\.(?:get|set) )(\d+)\b",
                           lambda m: f"{m[1]}{gmap[int(m[2])]}", line)
             line = re.sub(r"\b(call )(\d+)\b",
@@ -219,8 +191,6 @@ def build(out_path):
     last_global = max(i for i, l in enumerate(tail) if l.startswith("  (global "))
     extra_globals = (GEN / "globals.wat").read_text() if (GEN / "globals.wat").exists() else ""
 
-    # TRACE=1: every function gets its own "seen" wasm global, and on its first
-    # call runs mod_trace(n) (from cmods/trace.c)
     trace = os.environ.get("TRACE") == "1"
     if trace:
         if not (GEN / "trace.idx").exists():
