@@ -72,11 +72,14 @@ run:
 BASE := https://html-classic.itch.zone/html/21026653/ThePixelsAreAlive
 
 download:
-	mkdir -p Build TemplateData
+	mkdir -p Build TemplateData orig
 	wget -O index.html $(BASE)/index.html
 	@sed -i '/static.itch.io\/htmlgame.js/d' index.html
-	@if [ -f orig/ThePixelsAreAlive.wasm ]; then \
-		echo "orig/ already exists, leaving Build/ThePixelsAreAlive.wasm alone"; \
+	@if [ -f Build/ThePixelsAreAlive.wasm ]; then \
+		echo "Build/ThePixelsAreAlive.wasm already exists, leaving it alone"; \
+	elif [ -f orig/ThePixelsAreAlive.wasm ]; then \
+		echo "restoring Build/ThePixelsAreAlive.wasm from orig/"; \
+		cp orig/ThePixelsAreAlive.wasm Build/ThePixelsAreAlive.wasm; \
 	else \
 		wget --referer=https://wunoumenal.itch.io/ -U "Mozilla/5.0" \
 			-O Build/ThePixelsAreAlive.wasm.br $(BASE)/Build/ThePixelsAreAlive.wasm.br; \
@@ -98,5 +101,8 @@ download:
 		if brotli -t "$$f" >/dev/null 2>&1; then brotli -d --rm "$$f"; else mv "$$f" "$${f%.br}"; fi; \
 	done
 	@sed -i 's/\.br"/"/g' index.html
+	@if [ ! -f orig/ThePixelsAreAlive.wasm ] && [ -f Build/ThePixelsAreAlive.wasm ]; then \
+		cp Build/ThePixelsAreAlive.wasm orig/ThePixelsAreAlive.wasm; \
+	fi
 
 .PHONY: all split fn names decomp decompc check clean git FORCE run download
