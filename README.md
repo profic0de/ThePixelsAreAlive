@@ -26,6 +26,8 @@ make split
 # will take the function 1234 to the mods/ folder (in .wat format),
 # also this file will behave like a mod
 make fn F=1234
+# will copy the MapBounds_SetSize function into decompiled as a .c file
+make decompc F=MapBounds_SetSize
 ```
 Mods can be written in cmods/ (in .c) there are a few examples.
 The `log(str)` func will print a null terminated string to the terminal.
