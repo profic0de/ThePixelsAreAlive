@@ -129,10 +129,19 @@ def cbuild():
         *[f"--export={n}" for n in keep], "-o", f"{GEN}/mod.wasm", *objs)
     wat = run("wasm2wat", f"{GEN}/mod.wasm").splitlines(keepends=True)
 
-    # parse the module: imports (in order), exports, function bodies
-    imports, export_of, funcs, cur, mod_globals = [], {}, [], None, {}
+    # parse the module: imports (in order), exports, function bodies, types
+    imports, export_of, funcs, cur, mod_globals, mod_types = [], {}, [], None, {}, {}
     for line in wat:
-        if m := re.match(r'  \(import "env" "(\w+)" \(func', line):
+        if m := re.match(r'\s*\(type \(;(\d+);\)\s*\(func(.*)\)\)\s*$', line):
+            n = int(m.group(1)); ts = m.group(2)
+            params = []
+            for mm in re.finditer(r'\(param(?:\s+\$[^\s\)]+)?((?:\s+[if][0-9]+)+)\)', ts):
+                params.extend(mm.group(1).split())
+            results = []
+            for mm in re.finditer(r'\(result((?:\s+[if][0-9]+)+)\)', ts):
+                results.extend(mm.group(1).split())
+            mod_types[n] = (tuple(params), tuple(results))
+        elif m := re.match(r'  \(import "env" "(\w+)" \(func', line):
             imports.append(m[1])
         elif m := re.match(r'  \(import "env" "(\w+)" \(global', line):
             sys.exit(f"global {m[1]} is declared (GLOBAL_DECLARE) but never defined (GLOBAL_DEFINE)")
@@ -151,6 +160,15 @@ def cbuild():
                 sys.exit("C mods can't have static data (globals or string literals)")
         elif cur:
             cur[1].append(line)
+
+    # map mod type indices -> game type indices (needed for call_indirect)
+    game_types = _load_types()
+    game_by_sig = {(tuple(p), tuple(r)): n for n, (p, r) in game_types.items()}
+    type_map = {}
+    for n, sigv in mod_types.items():
+        if sigv not in game_by_sig:
+            sys.exit(f"C mod uses function type {sigv[0]} -> {sigv[1]} not present in game")
+        type_map[n] = game_by_sig[sigv]
 
     # global 0 is the stack pointer (shared with the game); the mod's own wasm
     # globals are appended after the game's
@@ -231,13 +249,19 @@ def cbuild():
                          f"is ({sig(func_text(new)[0])})")
         body = []
         for line in lines[1:]:
-            if re.search(r"call_indirect|ref\.func|memory\.init|data\.drop|table\.", line):
+            if re.search(r"ref\.func|memory\.init|data\.drop|table\.", line):
                 sys.exit(f"C mod uses something unsupported: {line.strip()}")
             line = re.sub(r"\b(global\.(?:get|set) )(\d+)\b",
                           lambda m: f"{m[1]}{gmap[int(m[2])]}", line)
             line = re.sub(r"\b(call )(\d+)\b",
                           lambda m: f"{m[1]}{imp_target[int(m[2])] if int(m[2]) < len(imports) else target[int(m[2])]}",
                           line)
+            def remap_ci(m):
+                t = int(m.group(1))
+                if t not in type_map:
+                    sys.exit(f"C mod uses unknown call_indirect type: {t}")
+                return f"call_indirect (type {type_map[t]})"
+            line = re.sub(r"call_indirect\s+\(type\s+(\d+)\)", remap_ci, line)
             body.append(line)
         return head + "".join(body)
 
@@ -434,18 +458,17 @@ def _wat_to_c(lines, func_index, name):
         return f'a{i}' if i < len(params) else f'v{i}'
 
     def lref(tok):
-        if tok.isdigit():
+        if isinstance(tok, int) or (isinstance(tok, str) and tok.isdigit()):
             return lname(int(tok))
-        return tok.lstrip('$').replace('.', '_').replace('-', '_')
+        return str(tok).lstrip('$').replace('.', '_').replace('-', '_')
 
     names, _ = load_names()
     sigs = _load_sigs()
 
     def fn(n):
         n = int(n)
-        if 0 <= n < len(names) and names[n]:
-            return names[n]
-        return f'func_{n}'
+        # cmod import symbol is always g<number>
+        return f'g{n}'
 
     used_globals = set()
     used_calls = []
@@ -453,6 +476,7 @@ def _wat_to_c(lines, func_index, name):
     uses_memory_size = False
     uses_memory_grow = False
     uses_indirect = False
+    uses_unsupported = False
     for line in lines[body_start:]:
         s = line.strip()
         if not s:
@@ -466,6 +490,10 @@ def _wat_to_c(lines, func_index, name):
             used_calls.append(int(cm.group(1)))
         if s.startswith('call_indirect'):
             uses_indirect = True
+        if s.startswith('ref.func') or s.startswith('table.'):
+            uses_unsupported = True
+        if s.startswith('memory.init') or s.startswith('data.drop'):
+            uses_unsupported = True
         # math/runtime helpers
         for op, sym in [('f32.abs','fabsf'),('f64.abs','fabs'),('f32.sqrt','sqrtf'),('f64.sqrt','sqrt')]:
             if s.startswith(op):
@@ -474,6 +502,9 @@ def _wat_to_c(lines, func_index, name):
             uses_memory_size = True
         if s.startswith('memory.grow'):
             uses_memory_grow = True
+    # game globals other than g0 (stack pointer) are not accessible from cmods
+    bad_globals = sorted(g for g in used_globals if g != 0)
+    can_full_cmod = (not uses_unsupported) and (not bad_globals)
 
     def call_expr(callee, stack):
         ptypes, rtypes = sigs.get(int(callee), ([], []))
@@ -490,56 +521,167 @@ def _wat_to_c(lines, func_index, name):
     out = []
     ret = ctype(result[0]) if len(result) == 1 else ('void' if not result else 'void /*multi-value*/')
     param_decls = ', '.join(f'{ctype(t)} {lname(i)}' for i, t in enumerate(params)) or 'void'
-    safe = name if name else f'f{func_index}'
-    out.append('// Decompiled pseudocode from WAT (for reading/reference).')
-    out.append(f'// Function: {func_index} ({name})')
-    out.append('// Source: src/ parts (exact WAT in sibling .wat file)')
-    out.append('// NOTE: Best-effort pseudocode, not a drop-in mod. Verify against the .wat file.')
-    out.append('')
-    out.append('/* wasm runtime placeholders (declared so names resolve) */')
-    out.append('#define MEM ((unsigned char*)0) /* wasm linear memory base */')
-    for g in sorted(used_globals):
-        out.append(f'static int g{g}; /* wasm global placeholder (not accessible from cmods) */')
-    if uses_memory_size:
-        out.append('static int memory_size(void);')
-    if uses_memory_grow:
-        out.append('static int memory_grow(int);')
-    for sym in sorted(used_math):
-        if sym in ('fabsf','sqrtf'):
-            out.append(f'static float {sym}(float);')
-        else:
-            out.append(f'static double {sym}(double);')
-    if uses_indirect:
-        out.append('static void* table_get(int idx); /* indirect table */')
-    if used_calls:
+    safe = name if name else str(func_index)
+    sym = name if name else str(func_index)
+    call_args = ', '.join(lname(i) for i in range(len(params)))
+    ret_kw = 'return ' if ret != 'void' else ''
+
+
+    # detect simple stack-frame prologue:
+    # global.get 0; i32.const N; i32.sub; local.tee X; global.set 0
+    frame_local = None
+    frame_size = None
+    if 0 in used_globals:
+        for i in range(body_start, len(lines)):
+            st = lines[i].strip().split(';;')[0].strip()
+            if not st:
+                continue
+            if st == 'global.get 0':
+                seq = []
+                j = i
+                while j < len(lines) and len(seq) < 5:
+                    sj = lines[j].strip().split(';;')[0].strip()
+                    if sj:
+                        seq.append(sj)
+                    j += 1
+                if len(seq) >= 5:
+                    m1 = re.match(r'i32\.const (\d+)$', seq[1] or '')
+                    m3 = re.match(r'local\.tee (\d+)$', seq[3] or '')
+                    if m1 and seq[2] == 'i32.sub' and m3 and seq[4] == 'global.set 0':
+                        frame_size = int(m1.group(1))
+                        frame_local = int(m3.group(1))
+                        break
+
+    if can_full_cmod:
+        out.append(f'// {func_index} ({name}) - auto-decompiled cmod')
+        out.append('// Source of truth: sibling .wat file')
+        out.append('//')
+        out.append('// Drop-in cmods/*.c candidate (compilable in this project).')
+        out.append('// Verify behavior against the .wat before relying on it.')
+        out.append('#include "mod.h"')
+        out.append('')
+        if 0 in used_globals and frame_local is None:
+            out.append('GLOBAL_DECLARE(g0); /* wasm stack pointer global */')
+        # game function imports
         seen = set()
         for c in used_calls:
             if c in seen:
                 continue
             seen.add(c)
             if c not in sigs:
-                out.append(f'static void {fn(c)}(void); /* func {c}; unknown signature */')
+                out.append(f'extern void g{c}(void); /* func {c}: unknown signature */')
                 continue
             ptypes, rtypes = sigs[c]
             r = ctype(rtypes[0]) if len(rtypes) == 1 else ('void' if not rtypes else 'int /*multi*/')
             ps = ', '.join(ctype(t) for t in ptypes) or 'void'
-            out.append(f'static {r} {fn(c)}({ps}); /* func {c} */')
-    out.append('')
-    out.append(f'{ret} func_{safe}({param_decls}) {{')
-    for i, t in enumerate(local_types):
-        if i < len(params):
-            continue
-        out.append(f'  {ctype(t)} {lname(i)} = 0;')
-    if len(local_types) > len(params):
+            nm = names[c] if 0 <= c < len(names) and names[c] else f'func_{c}'
+            out.append(f'extern {r} g{c}({ps}); /* {nm} */')
+        if used_math:
+            for msym in sorted(used_math):
+                if msym in ('fabsf','sqrtf'):
+                    out.append(f'extern float {msym}(float);')
+                else:
+                    out.append(f'extern double {msym}(double);')
         out.append('')
-
+        out.append(f'{ret} f{sym}({param_decls}) {{')
+        if 0 in used_globals and frame_local is None:
+            out.append('  int g0v = 0;')
+            out.append('  GLOBAL_GET(g0, g0v);')
+        if frame_local is not None:
+            out.append(f'  unsigned char _frame[{frame_size}];')
+            out.append(f'  int _framep = (int)(unsigned long)(void*)_frame;')
+            out.append('  int g0v = _framep; /* wasm stack pointer (frame model) */')
+        for i, t in enumerate(local_types):
+            if i < len(params):
+                continue
+            if frame_local is not None and i == frame_local:
+                continue
+            out.append(f'  {ctype(t)} {lname(i)} = 0;')
+        out.append('')
+    else:
+        out.append(f'// {func_index} ({name}) - decompiled reference')
+        out.append('// Source of truth: sibling .wat file')
+        out.append('//')
+        out.append('// Uses wasm features not safely auto-translatable to cmod C (non-g0 globals,')
+        out.append('// call_indirect/table, etc.). Drop-in hook keeps original behavior; reference below.')
+        out.append('')
+        out.append(f'extern {ret} orig{sym}({param_decls});')
+        out.append('')
+        out.append(f'{ret} f{sym}({param_decls}) {{')
+        out.append(f'    {ret_kw}orig{sym}({call_args});')
+        out.append('}')
+        out.append('')
+        out.append('// Decompiled reference (best-effort pseudocode, NOT compilable):')
+        out.append(f'// {ret} decompiled_{safe}({param_decls}) {{')
+        for g in sorted(used_globals):
+            out.append(f'//   int g{g} = 0; // wasm global (placeholder)')
+        for msym in sorted(used_math):
+            if msym in ('fabsf','sqrtf'):
+                out.append(f'//   float {msym}(float);')
+            else:
+                out.append(f'//   double {msym}(double);')
+        if uses_indirect:
+            out.append('//   void *table_get(int); // indirect call table (not supported in cmods)')
+        seen = set()
+        for c in used_calls:
+            if c in seen:
+                continue
+            seen.add(c)
+            if c not in sigs:
+                out.append(f'//   void {fn(c)}(void); // func {c}; unknown signature')
+                continue
+            ptypes, rtypes = sigs[c]
+            r = ctype(rtypes[0]) if len(rtypes) == 1 else ('void' if not rtypes else 'int /*multi*/')
+            ps = ', '.join(ctype(t) for t in ptypes) or 'void'
+            out.append(f'//   {r} {fn(c)}({ps}); // func {c}')
+        for i, t in enumerate(local_types):
+            if i < len(params):
+                continue
+            out.append(f'//   {ctype(t)} {lname(i)} = 0;')
+        out.append('//')
     stack = []
     indent = 1
     ctrl_stack = []  # wasm control stack
     uid = 0
+    state = {'frame_inited': False, 'skip_lines': set()}
+    # mark prologue/epilogue lines to skip in frame mode
+    if frame_local is not None:
+        for i in range(body_start, len(lines)):
+            st = lines[i].strip().split(';;')[0].strip()
+            if not st:
+                continue
+            if st == 'global.get 0':
+                seq = []
+                idxs = []
+                j = i
+                while j < len(lines) and len(seq) < 5:
+                    sj = lines[j].strip().split(';;')[0].strip()
+                    if sj:
+                        seq.append(sj); idxs.append(j)
+                    j += 1
+                # prologue
+                if len(seq) >= 5 and re.match(r'i32\.const (\d+)$', seq[1] or '') and seq[2]=='i32.sub' and seq[3]==f'local.tee {frame_local}' and seq[4]=='global.set 0':
+                    for k in idxs[:5]: state['skip_lines'].add(k)
+                    break
+        # epilogue(s): local.get frame; i32.const size; i32.add; global.set 0
+        for i in range(body_start, len(lines)):
+            st = lines[i].strip().split(';;')[0].strip()
+            if st == f'local.get {frame_local}':
+                seq=[]; idxs=[]
+                j=i
+                while j < len(lines) and len(seq) < 4:
+                    sj = lines[j].strip().split(';;')[0].strip()
+                    if sj:
+                        seq.append(sj); idxs.append(j)
+                    j += 1
+                if len(seq)>=4 and seq[1]==f'i32.const {frame_size}' and seq[2]=='i32.add' and seq[3]=='global.set 0':
+                    for k in idxs[:4]: state['skip_lines'].add(k)
 
     def emit(s=''):
-        out.append('  ' * indent + s)
+        if can_full_cmod:
+            out.append(('  ' * indent) + s)
+        else:
+            out.append('//' + ('  ' * indent) + (' ' + s if s else ''))
 
     def pop():
         return stack.pop() if stack else '/*empty*/'
@@ -564,8 +706,10 @@ def _wat_to_c(lines, func_index, name):
             'i64.load8_s': 'signed char', 'i64.load8_u': 'unsigned char', 'i64.load16_s': 'short', 'i64.load16_u': 'unsigned short',
             'i64.load32_s': 'int', 'i64.load32_u': 'unsigned int',
         }.get(op, 'int')
-        o = f' + {off}' if off else ''
-        return f'(*( {size}* )(MEM + ({addr}){o}))'
+        base = addr
+        if off:
+            base = f'({addr} + {off})'
+        return f'(*( {size}* )({base}))'
 
     def store_stmt(line_s, addr, val):
         m = re.search(r'offset=(\d+)', line_s)
@@ -575,11 +719,15 @@ def _wat_to_c(lines, func_index, name):
             'i32.store': 'int', 'i64.store': 'long long', 'f32.store': 'float', 'f64.store': 'double',
             'i32.store8': 'unsigned char', 'i32.store16': 'unsigned short', 'i64.store8': 'unsigned char', 'i64.store16': 'unsigned short', 'i64.store32': 'unsigned int',
         }.get(op, 'int')
-        o = f' + {off}' if off else ''
-        return f'*( {size}* )(MEM + ({addr}){o}) = ({size})({val});'
+        base = addr
+        if off:
+            base = f'({addr} + {off})'
+        return f'*( {size}* )({base}) = ({size})({val});'
 
-    for line in lines[body_start:]:
+    for li, line in enumerate(lines[body_start:], body_start):
         s = line.strip()
+        if li in state.get('skip_lines', set()):
+            continue
         if not s:
             continue
         if ';;' in s:
@@ -616,7 +764,7 @@ def _wat_to_c(lines, func_index, name):
             emit('} else {')
             indent += 1
             continue
-        if s == 'end':
+        if s == 'end' or s.endswith('end)') or s.endswith('end))'):
             if not ctrl_stack:
                 continue
             info = ctrl_stack.pop()
@@ -638,52 +786,84 @@ def _wat_to_c(lines, func_index, name):
         args = parts[1:]
 
         if op == 'local.get':
-            push(lref(args[0]))
+            li = int(args[0])
+            if can_full_cmod and frame_local is not None and li == frame_local:
+                push('_framep')
+            else:
+                push(lref(li))
         elif op == 'local.set':
-            emit(f'{lref(args[0])} = {pop()};')
+            li = int(args[0])
+            if can_full_cmod and frame_local is not None and li == frame_local:
+                pop()  # frame pointer is fixed
+            else:
+                emit(f'{lref(li)} = {pop()};')
         elif op == 'local.tee':
-            v = pop(); emit(f'{lref(args[0])} = {v};'); push(lref(args[0]))
+            li = int(args[0])
+            v = pop()
+            if can_full_cmod and frame_local is not None and li == frame_local:
+                push('_framep')
+            else:
+                emit(f'{lref(li)} = {v};'); push(lref(li))
         elif op == 'global.get':
-            push(f'g{args[0]}')
+            gi = int(args[0])
+            if can_full_cmod and gi == 0:
+                push('g0v')
+            else:
+                push(f'g{gi}')
         elif op == 'global.set':
-            emit(f'g{args[0]} = {pop()};')
+            gi = int(args[0])
+            val = pop()
+            if can_full_cmod and gi == 0:
+                emit(f'g0v = {val};')
+            else:
+                emit(f'g{gi} = {val};')
         elif op in ('i32.const', 'i64.const', 'f32.const', 'f64.const'):
             push(args[0] if args else '0')
         elif op == 'call':
             callee = int(args[0])
             expr, rtype = call_expr(callee, stack)
+            if can_full_cmod and 0 in used_globals and frame_local is None:
+                emit('GLOBAL_SET(g0, g0v);')
             if rtype is None:
                 emit(f'{expr};')
             else:
                 tmp = f'_t{len(out)}'
                 emit(f'{ctype(rtype)} {tmp} = {expr};')
                 push(tmp)
+            if can_full_cmod and 0 in used_globals and frame_local is None:
+                emit('GLOBAL_GET(g0, g0v);')
         elif op == 'call_indirect':
-            # e.g. call_indirect (type 2)  or  call_indirect (type $t)
+            # e.g. call_indirect (type 2)
             tnum = None
-            for a in args:
-                if a.isdigit():
-                    tnum = int(a)
-                    break
             m = re.search(r'\(type\s+(\d+)\)', s)
             if m:
                 tnum = int(m.group(1))
+            else:
+                for a in args:
+                    if str(a).isdigit():
+                        tnum = int(a); break
             types = _load_types()
             ptypes, rtypes = types.get(tnum, ([], [])) if tnum is not None else ([], [])
             table_index = pop()
             argc = len(ptypes)
-            cargs = [pop() if stack else '/*missing_arg*/' for _ in range(argc)]
+            cargs = [pop() if stack else '0' for _ in range(argc)]
             cargs.reverse()
-            sig = f"{ctype(rtypes[0]) if len(rtypes)==1 else ('void' if not rtypes else 'int')} (*)({', '.join(ctype(t) for t in ptypes) or 'void'})"
-            call_expr_txt = f"(({sig})table_get({table_index}))({', '.join(cargs)})"
+            ret_t = ctype(rtypes[0]) if len(rtypes) == 1 else ('void' if not rtypes else 'int')
+            param_t = ', '.join(ctype(t) for t in ptypes) or 'void'
+            call_expr_txt = f"(({ret_t} (*)({param_t})){table_index})({', '.join(cargs)})"
+            if can_full_cmod and 0 in used_globals and frame_local is None:
+                emit('GLOBAL_SET(g0, g0v);')
             if len(rtypes) == 0:
                 emit(f'{call_expr_txt}; /* call_indirect type {tnum} */')
             else:
                 tmp = f'_t{len(out)}'
-                rt = ctype(rtypes[0]) if len(rtypes)==1 else 'int'
-                emit(f'{rt} {tmp} = {call_expr_txt}; /* call_indirect type {tnum} */')
+                emit(f'{ret_t} {tmp} = {call_expr_txt}; /* call_indirect type {tnum} */')
                 push(tmp)
+            if can_full_cmod and 0 in used_globals and frame_local is None:
+                emit('GLOBAL_GET(g0, g0v);')
         elif op == 'return':
+            if can_full_cmod and 0 in used_globals and frame_local is None:
+                emit('GLOBAL_SET(g0, g0v);')
             if stack and result:
                 emit(f'return {pop()};')
             else:
@@ -741,14 +921,24 @@ def _wat_to_c(lines, func_index, name):
         elif op == 'f64.sqrt':
             a=pop(); push(f'sqrt((double)({a}))')
         elif op == 'i32.wrap_i64':
-            a=pop(); push(f'((int32_t)({a}))')
-        elif op in ('i64.extend_i32_s','i64.extend_i32_u'):
-            a=pop(); push(f'((int64_t)({a}))')
+            a=pop(); push(f'((int)({a}))')
+        elif op == 'i64.extend_i32_s':
+            a=pop(); push(f'((long long)({a}))')
+        elif op == 'i64.extend_i32_u':
+            a=pop(); push(f'((long long)(unsigned int)({a}))')
         elif op == 'f32.demote_f64':
             a=pop(); push(f'((float)({a}))')
         elif op == 'f64.promote_f32':
             a=pop(); push(f'((double)({a}))')
-        elif op.startswith(('f32.convert_', 'f64.convert_', 'i32.trunc_', 'i64.trunc_', 'f32.reinterpret_', 'f64.reinterpret_', 'i32.reinterpret_', 'i64.reinterpret_')):
+        elif op == 'i32.reinterpret_f32':
+            a=pop(); push(f'/*{op}*/({a})')
+        elif op == 'i64.reinterpret_f64':
+            a=pop(); push(f'/*{op}*/({a})')
+        elif op == 'f32.reinterpret_i32':
+            a=pop(); push(f'/*{op}*/({a})')
+        elif op == 'f64.reinterpret_i64':
+            a=pop(); push(f'/*{op}*/({a})')
+        elif op.startswith(('f32.convert_', 'f64.convert_', 'i32.trunc_', 'i64.trunc_')):
             a=pop(); push(f'/*{op}*/({a})')
         elif op == 'br_if':
             cond = pop(); depth = int(args[0]) if args else 0
@@ -770,9 +960,16 @@ def _wat_to_c(lines, func_index, name):
         else:
             emit(f'/* TODO: {s} */')
 
+    if can_full_cmod:
+        if 0 in used_globals and frame_local is None:
+            emit('GLOBAL_SET(g0, g0v);')
+        if result and len(result) == 1 and stack:
+            emit(f'return {pop()};')
+        out.append('}')
+        return '\n'.join(out) + '\n'
     if result and len(result) == 1 and stack:
         emit(f'return {pop()};')
-    out.append('}')
+    out.append('// }')
     return '\n'.join(out) + '\n'
 
 def decompile(token, outdir=None):
