@@ -8,6 +8,7 @@ from pathlib import Path
 
 SRC, MODS, CMODS, GEN = Path("src"), Path("mods"), Path("cmods"), Path("build/cmods")
 FUNC = re.compile(r"  \(func (?:\$\S+ )?\(;(\d+);\)")
+FNAMES = SRC / "FUNCTIONS.txt"
 
 
 def fix_nl(text):
@@ -17,6 +18,40 @@ def fix_nl(text):
 def index():
     rows = [l.split() for l in (SRC / "INDEX.txt").read_text().splitlines() if l[0] != "#"]
     return [(name, int(a), int(b)) for name, a, b in rows]
+
+
+def load_names():
+    if not FNAMES.exists():
+        return [], {}
+    names = [l.rstrip("\n") for l in FNAMES.open()]
+    by_name = {}
+    for i, name in enumerate(names):
+        if name:
+            if name in by_name:
+                sys.exit(f"duplicate function name in {FNAMES}: {name}")
+            by_name[name] = i
+    return names, by_name
+
+
+def resolve(token):
+    token = str(token)
+    if re.fullmatch(r"\d+", token):
+        return int(token)
+    _, by_name = load_names()
+    if token in by_name:
+        return by_name[token]
+    # allow f1234 / g1234 style
+    m = re.fullmatch(r"[fg](\d+)", token)
+    if m:
+        return int(m.group(1))
+    sys.exit(f"unknown function: {token} (use a number or a name from {FNAMES})")
+
+
+def fname(n):
+    names, _ = load_names()
+    if 0 <= n < len(names) and names[n]:
+        return names[n]
+    return f"f{n}"
 
 
 def func_text(n):
@@ -34,17 +69,25 @@ def func_text(n):
             inside = False
         if inside:
             out.append(line)
+    if not out:
+        sys.exit(f"function {n} body not found in src parts")
     return out
 
 
-def extract(n):
+def extract(token):
+    n = resolve(token)
     lines = func_text(n)
+    # prefer numeric name for compatibility, but also accept existing named file
+    named = MODS / f"{fname(n)}.wat" if fname(n) != f"f{n}" else None
     dest = MODS / f"f{n}.wat"
+    if named and named.exists():
+        sys.exit(f"{named} already exists")
     if dest.exists():
         sys.exit(f"{dest} already exists")
     MODS.mkdir(exist_ok=True)
+    # use numeric filename by default
     dest.write_text("".join(lines))
-    print(f"wrote {dest} ({len(lines)} lines)")
+    print(f"wrote {dest} ({len(lines)} lines, name: {fname(n)})")
 
 
 def run(*cmd):
@@ -78,7 +121,9 @@ def cbuild():
     if data := sorted({s[-1] for s in syms if "DATA" in s}):
         sys.exit(f"C mods can't have globals or static data in memory: {', '.join(data)} "
                  f"(use the wasm globals from cmods/mod.h for state)")
-    exports = sorted({s[-1] for s in syms if "CODE" in s and re.fullmatch(r"f\d+", s[-1])})
+    def is_export_name(name):
+        return bool(re.fullmatch(r"f\d+", name)) or (load_names()[1].get(name.removeprefix("f")) is not None)
+    exports = sorted({s[-1] for s in syms if "CODE" in s and is_export_name(s[-1])})
     keep = exports + (["mod_trace"] if any("CODE" in s and s[-1] == "mod_trace" for s in syms) else [])
     run("wasm-ld", "--no-entry", "--allow-undefined", "--strip-all",
         *[f"--export={n}" for n in keep], "-o", f"{GEN}/mod.wasm", *objs)
@@ -116,37 +161,73 @@ def cbuild():
     base = max(b for _, _, b in index()) + 1
     for p in MODS.glob("add_*.wat"):
         base += len(re.findall(r"\(func[\s)]", p.read_text()))
+    _, names_by = load_names()
+    def export_target(name):
+        if re.fullmatch(r"f\d+", name):
+            return int(name[1:])
+        if name.startswith("f") and name[1:] in names_by:
+            return names_by[name[1:]]
+        if name in names_by:
+            return names_by[name]
+        return None
     target, added = {}, []
     for idx, _ in funcs:
         name = export_of.get(idx, "")
-        if re.fullmatch(r"f\d+", name):
-            target[idx] = int(name[1:])
+        t = export_target(name)
+        if t is not None:
+            target[idx] = t
         else:
             target[idx] = base + len(added)
             added.append(idx)
             if name == "mod_trace":  # remembered for TRACE=1 builds
                 (GEN / "trace.idx").write_text(str(target[idx]))
     hooks = {}
+    def name_or_f(n):
+        return fname(n)
+    def orig_num(name):
+        m = re.fullmatch(r"orig(\d+)", name)
+        if m:
+            return int(m.group(1))
+        m = re.fullmatch(r"orig([A-Za-z0-9_]+)", name)
+        if m and m.group(1) in names_by:
+            return names_by[m.group(1)]
+        return None
+    def g_num(name):
+        m = re.fullmatch(r"g(\d+)", name)
+        if m:
+            return int(m.group(1))
+        m = re.fullmatch(r"g([A-Za-z0-9_]+)", name)
+        if m and m.group(1) in names_by:
+            return names_by[m.group(1)]
+        return None
     for name in imports:
-        if m := re.fullmatch(r"orig(\d+)", name):
-            if f"f{m[1]}" not in exports:
-                sys.exit(f"{name} is used but f{m[1]} is not defined (use g{m[1]} to call it)")
-            hooks[int(m[1])] = base + len(added) + len(hooks)
+        n = orig_num(name)
+        if n is not None:
+            # accept f<number>, f<name>, or plain <name> export for this function
+            candidates = {f"f{n}"}
+            nm = fname(n)
+            if nm != f"f{n}":
+                candidates |= {f"f{nm}", nm}
+            if not (candidates & set(exports)):
+                sys.exit(f"{name} is used but replacement for function {n} ({fname(n)}) is not defined")
+            hooks[n] = base + len(added) + len(hooks)
     imp_target = []
     for name in imports:
-        if m := re.fullmatch(r"g(\d+)", name):
-            imp_target.append(int(m[1]))
-        elif m := re.fullmatch(r"orig(\d+)", name):
-            imp_target.append(hooks[int(m[1])])
+        gn = g_num(name)
+        on = orig_num(name)
+        if gn is not None:
+            imp_target.append(gn)
+        elif on is not None:
+            imp_target.append(hooks[on])
         else:
-            sys.exit(f"undefined symbol in C mod: {name} (no libc; call game functions as g<N>)")
+            sys.exit(f"undefined symbol in C mod: {name} (no libc; call game functions as g<N> or g<Name>)")
 
     def convert(idx, lines):
         new = target[idx]
         head = f"  (func (;{new};)" + (" " + sig(lines[0]) if sig(lines[0]) else "") + "\n"
-        if idx in export_of and re.fullmatch(r"f\d+", export_of[idx]):
+        if idx in export_of and export_target(export_of[idx]) is not None:
             if sig(func_text(new)[0]) != sig(lines[0]):
-                sys.exit(f"{export_of[idx]}: signature is ({sig(lines[0])}) but the original "
+                sys.exit(f"{export_of[idx]} (func {new} {fname(new)}): signature is ({sig(lines[0])}) but the original "
                          f"is ({sig(func_text(new)[0])})")
         body = []
         for line in lines[1:]:
@@ -180,13 +261,28 @@ def cbuild():
 
 def build(out_path):
     repl = {}
-    for p in [*MODS.glob("f[0-9]*.wat"), *GEN.glob("f[0-9]*.wat")]:
-        n = int(p.stem[1:])
+    mod_files = [*MODS.glob("*.wat"), *GEN.glob("f[0-9]*.wat"), *GEN.glob("add_c.wat"), *GEN.glob("*.wat")]
+    # de-dup while preserving order
+    seenp = set(); uniq=[]
+    for p in mod_files:
+        rp=str(p)
+        if rp in seenp: continue
+        seenp.add(rp); uniq.append(p)
+    for p in uniq:
+        name = p.stem
+        if name.startswith("add_") or name in ("add_c", "globals"):
+            continue
+        # accept f1234.wat or Name.wat
+        if name.startswith("f") and name[1:].isdigit():
+            n = int(name[1:])
+        else:
+            n = resolve(name)
         if n in repl:
-            sys.exit(f"function {n} is replaced twice (mods/ and cmods/)")
+            sys.exit(f"function {n} ({fname(n)}) is replaced twice")
         repl[n] = fix_nl(p.read_text())
     adds = [fix_nl(p.read_text()) for p in sorted(MODS.glob("add_*.wat"))]
-    adds += [fix_nl(p.read_text()) for p in GEN.glob("add_c.wat")]
+    if (GEN / "add_c.wat").exists():
+        adds += [fix_nl((GEN / "add_c.wat").read_text())]
     tail = (SRC / "tail.wat").read_text().splitlines(keepends=True)
     last_global = max(i for i, l in enumerate(tail) if l.startswith("  (global "))
     extra_globals = (GEN / "globals.wat").read_text() if (GEN / "globals.wat").exists() else ""
@@ -236,11 +332,618 @@ def build(out_path):
     print(f"{len(used)} replaced, {len(adds)} added" + (f", {traced} functions traced" if trace else ""))
 
 
+
+def _load_sigs():
+    # lazily build func_index -> (params, results)
+    cache = getattr(_load_sigs, "cache", None)
+    if cache is not None:
+        return cache
+    sigs = {}
+    # imports
+    for line in (SRC / 'head.wat').open():
+        m = re.match(r'\s*\(import\s+"[^"]+"\s+"[^"]+"\s+\(func \(;(\d+);\)\s*(?:\(type \d+\)\s*)?(.*)\)\)\s*$', line)
+        if m:
+            n = int(m.group(1))
+            s = m.group(2)
+            params = []
+            for mm in re.finditer(r'\(param(?:\s+\$[^\s\)]+)?((?:\s+[if][0-9]+)+)\)', s):
+                params.extend(mm.group(1).split())
+            results = []
+            for mm in re.finditer(r'\(result((?:\s+[if][0-9]+)+)\)', s):
+                results.extend(mm.group(1).split())
+            sigs[n] = (params, results)
+        elif line.startswith('  (func'):
+            break
+    # defined funcs
+    for p in sorted(SRC.glob('part_*.wat')):
+        for line in p.open():
+            m = re.match(r'\s*\(func \(;(\d+);\)\s*(?:\(type \d+\)\s*)?(.*)$', line)
+            if m:
+                n = int(m.group(1))
+                s = m.group(2)
+                params = []
+                for mm in re.finditer(r'\(param(?:\s+\$[^\s\)]+)?((?:\s+[if][0-9]+)+)\)', s):
+                    params.extend(mm.group(1).split())
+                results = []
+                for mm in re.finditer(r'\(result((?:\s+[if][0-9]+)+)\)', s):
+                    results.extend(mm.group(1).split())
+                sigs[n] = (params, results)
+    _load_sigs.cache = sigs
+    return sigs
+
+
+def _load_types():
+    cache = getattr(_load_types, "cache", None)
+    if cache is not None:
+        return cache
+    types = {}
+    for line in (SRC / 'head.wat').open():
+        m = re.match(r'\s*\(type \(;(\d+);\)\s*\(func(.*)\)\)\s*$', line)
+        if m:
+            n = int(m.group(1)); s = m.group(2)
+            params = []
+            for mm in re.finditer(r'\(param(?:\s+\$[^\s\)]+)?((?:\s+[if][0-9]+)+)\)', s):
+                params.extend(mm.group(1).split())
+            results = []
+            for mm in re.finditer(r'\(result((?:\s+[if][0-9]+)+)\)', s):
+                results.extend(mm.group(1).split())
+            types[n] = (params, results)
+        elif line.startswith('  (func') or line.startswith('  (import'):
+            # types come before imports/funcs in our head; but be safe
+            if types:
+                pass
+    _load_types.cache = types
+    return types
+
+
+def _wat_to_c(lines, func_index, name):
+    # Best-effort WAT -> readable C-like pseudocode.
+    # Not compilable. Intended for understanding/modding.
+    header = lines[0].strip()
+    params = []
+    for m in re.finditer(r"\(param(?:\s+\$[^\s\)]+)?((?:\s+[if][0-9]+)+)\)", header):
+        params.extend(m.group(1).split())
+    if not params:
+        for m in re.finditer(r"\(param\s+((?:[if][0-9]+\s*)+)\)", header):
+            params.extend(m.group(1).split())
+
+    result = []
+    m = re.search(r"\(result\s+([if][0-9]+(?:\s+[if][0-9]+)*)\)", header)
+    if m:
+        result = m.group(1).split()
+
+    local_types = list(params)
+    body_start = 1
+    for i, line in enumerate(lines[1:], 1):
+        ls = line.strip()
+        mm = re.match(r"\(local(?:\s+\$[^\s\)]+)?\s*((?:[if][0-9]+\s*)+)\)\s*$", ls)
+        if mm:
+            local_types.extend(mm.group(1).split())
+            body_start = i + 1
+        elif ls.startswith('(local'):
+            for mm2 in re.finditer(r"([if][0-9]+)", ls.replace('(local', '')):
+                local_types.append(mm2.group(1))
+            body_start = i + 1
+        else:
+            break
+
+    def ctype(t):
+        return {'i32': 'int', 'i64': 'long long', 'f32': 'float', 'f64': 'double'}.get(t, t)
+
+    def lname(i):
+        return f'a{i}' if i < len(params) else f'v{i}'
+
+    def lref(tok):
+        if tok.isdigit():
+            return lname(int(tok))
+        return tok.lstrip('$').replace('.', '_').replace('-', '_')
+
+    names, _ = load_names()
+    sigs = _load_sigs()
+
+    def fn(n):
+        n = int(n)
+        if 0 <= n < len(names) and names[n]:
+            return names[n]
+        return f'func_{n}'
+
+    used_globals = set()
+    used_calls = []
+    used_math = set()
+    uses_memory_size = False
+    uses_memory_grow = False
+    uses_indirect = False
+    for line in lines[body_start:]:
+        s = line.strip()
+        if not s:
+            continue
+        if ';;' in s:
+            s = s.split(';;', 1)[0].strip()
+        for gm in re.finditer(r'\bglobal\.(?:get|set)\s+(\d+)', s):
+            used_globals.add(int(gm.group(1)))
+        cm = re.match(r'call\s+(\d+)', s)
+        if cm:
+            used_calls.append(int(cm.group(1)))
+        if s.startswith('call_indirect'):
+            uses_indirect = True
+        # math/runtime helpers
+        for op, sym in [('f32.abs','fabsf'),('f64.abs','fabs'),('f32.sqrt','sqrtf'),('f64.sqrt','sqrt')]:
+            if s.startswith(op):
+                used_math.add(sym)
+        if s.startswith('memory.size'):
+            uses_memory_size = True
+        if s.startswith('memory.grow'):
+            uses_memory_grow = True
+
+    def call_expr(callee, stack):
+        ptypes, rtypes = sigs.get(int(callee), ([], []))
+        argc = len(ptypes)
+        args = [stack.pop() if stack else '/*missing_arg*/' for _ in range(argc)]
+        args.reverse()
+        expr = f"{fn(callee)}({', '.join(args)})"
+        if len(rtypes) == 0:
+            return expr, None
+        if len(rtypes) == 1:
+            return expr, rtypes[0]
+        return expr, 'i32'
+
+    out = []
+    ret = ctype(result[0]) if len(result) == 1 else ('void' if not result else 'void /*multi-value*/')
+    param_decls = ', '.join(f'{ctype(t)} {lname(i)}' for i, t in enumerate(params)) or 'void'
+    safe = name if name else f'f{func_index}'
+    out.append('// Decompiled pseudocode from WAT (for reading/reference).')
+    out.append(f'// Function: {func_index} ({name})')
+    out.append('// Source: src/ parts (exact WAT in sibling .wat file)')
+    out.append('// NOTE: Best-effort pseudocode, not a drop-in mod. Verify against the .wat file.')
+    out.append('')
+    out.append('/* wasm runtime placeholders (declared so names resolve) */')
+    out.append('#define MEM ((unsigned char*)0) /* wasm linear memory base */')
+    for g in sorted(used_globals):
+        out.append(f'static int g{g}; /* wasm global placeholder (not accessible from cmods) */')
+    if uses_memory_size:
+        out.append('static int memory_size(void);')
+    if uses_memory_grow:
+        out.append('static int memory_grow(int);')
+    for sym in sorted(used_math):
+        if sym in ('fabsf','sqrtf'):
+            out.append(f'static float {sym}(float);')
+        else:
+            out.append(f'static double {sym}(double);')
+    if uses_indirect:
+        out.append('static void* table_get(int idx); /* indirect table */')
+    if used_calls:
+        seen = set()
+        for c in used_calls:
+            if c in seen:
+                continue
+            seen.add(c)
+            if c not in sigs:
+                out.append(f'static void {fn(c)}(void); /* func {c}; unknown signature */')
+                continue
+            ptypes, rtypes = sigs[c]
+            r = ctype(rtypes[0]) if len(rtypes) == 1 else ('void' if not rtypes else 'int /*multi*/')
+            ps = ', '.join(ctype(t) for t in ptypes) or 'void'
+            out.append(f'static {r} {fn(c)}({ps}); /* func {c} */')
+    out.append('')
+    out.append(f'{ret} func_{safe}({param_decls}) {{')
+    for i, t in enumerate(local_types):
+        if i < len(params):
+            continue
+        out.append(f'  {ctype(t)} {lname(i)} = 0;')
+    if len(local_types) > len(params):
+        out.append('')
+
+    stack = []
+    indent = 1
+    ctrl_stack = []  # wasm control stack
+    uid = 0
+
+    def emit(s=''):
+        out.append('  ' * indent + s)
+
+    def pop():
+        return stack.pop() if stack else '/*empty*/'
+
+    def push(v):
+        stack.append(v)
+
+    def label_for_depth(depth):
+        if depth < 0 or depth >= len(ctrl_stack):
+            return f'label_depth_{depth}'
+        entry = ctrl_stack[-(depth + 1)]
+        # br to loop jumps to loop header; br to block/if jumps to end
+        return entry['label'] if entry['kind'] == 'loop' else entry['end_label']
+
+    def load_expr(line_s, addr):
+        m = re.search(r'offset=(\d+)', line_s)
+        off = int(m.group(1)) if m else 0
+        op = line_s.split()[0]
+        size = {
+            'i32.load': 'int', 'i64.load': 'long long', 'f32.load': 'float', 'f64.load': 'double',
+            'i32.load8_s': 'signed char', 'i32.load8_u': 'unsigned char', 'i32.load16_s': 'short', 'i32.load16_u': 'unsigned short',
+            'i64.load8_s': 'signed char', 'i64.load8_u': 'unsigned char', 'i64.load16_s': 'short', 'i64.load16_u': 'unsigned short',
+            'i64.load32_s': 'int', 'i64.load32_u': 'unsigned int',
+        }.get(op, 'int')
+        o = f' + {off}' if off else ''
+        return f'(*( {size}* )(MEM + ({addr}){o}))'
+
+    def store_stmt(line_s, addr, val):
+        m = re.search(r'offset=(\d+)', line_s)
+        off = int(m.group(1)) if m else 0
+        op = line_s.split()[0]
+        size = {
+            'i32.store': 'int', 'i64.store': 'long long', 'f32.store': 'float', 'f64.store': 'double',
+            'i32.store8': 'unsigned char', 'i32.store16': 'unsigned short', 'i64.store8': 'unsigned char', 'i64.store16': 'unsigned short', 'i64.store32': 'unsigned int',
+        }.get(op, 'int')
+        o = f' + {off}' if off else ''
+        return f'*( {size}* )(MEM + ({addr}){o}) = ({size})({val});'
+
+    for line in lines[body_start:]:
+        s = line.strip()
+        if not s:
+            continue
+        if ';;' in s:
+            s = s.split(';;', 1)[0].strip()
+        if not s:
+            continue
+
+        m = re.match(r'^(block|loop)(?:\s+\(result\s+([if][0-9]+)\))?.*$', s)
+        if m:
+            kind = m.group(1); uid += 1
+            lab = f'{kind}_{uid}'
+            end_lab = f'{lab}_end'
+            ctrl_stack.append({'kind': kind, 'label': lab, 'end_label': end_lab, 'stack_depth': len(stack), 'result': m.group(2)})
+            if kind == 'block':
+                emit(f'{lab}: {{')
+            else:
+                emit(f'{lab}: for (;;) {{')
+            indent += 1
+            continue
+        m = re.match(r'^if(?:\s+\(result\s+([if][0-9]+)\))?\s*$', s)
+        if m:
+            cond = pop(); uid += 1
+            lab = f'if_{uid}'; end_lab = f'{lab}_end'
+            ctrl_stack.append({'kind': 'if', 'label': lab, 'end_label': end_lab, 'stack_depth': len(stack), 'result': m.group(1), 'else': False})
+            emit(f'if ({cond}) {{')
+            indent += 1
+            continue
+        if s == 'else':
+            if ctrl_stack and ctrl_stack[-1]['kind'] == 'if':
+                sd = ctrl_stack[-1]['stack_depth']
+                del stack[sd:]
+                ctrl_stack[-1]['else'] = True
+            indent = max(1, indent - 1)
+            emit('} else {')
+            indent += 1
+            continue
+        if s == 'end':
+            if not ctrl_stack:
+                continue
+            info = ctrl_stack.pop()
+            indent = max(1, indent - 1)
+            if info['kind'] == 'loop':
+                emit('break;')
+                emit('}')
+            elif info['kind'] == 'block':
+                emit('}')
+                emit(f'{info["end_label"]}:;')
+            else:
+                emit('}')
+            continue
+
+        parts = [p for p in s.replace('(', ' ( ').replace(')', ' ) ').split() if p not in ('(', ')')]
+        if not parts:
+            continue
+        op = parts[0]
+        args = parts[1:]
+
+        if op == 'local.get':
+            push(lref(args[0]))
+        elif op == 'local.set':
+            emit(f'{lref(args[0])} = {pop()};')
+        elif op == 'local.tee':
+            v = pop(); emit(f'{lref(args[0])} = {v};'); push(lref(args[0]))
+        elif op == 'global.get':
+            push(f'g{args[0]}')
+        elif op == 'global.set':
+            emit(f'g{args[0]} = {pop()};')
+        elif op in ('i32.const', 'i64.const', 'f32.const', 'f64.const'):
+            push(args[0] if args else '0')
+        elif op == 'call':
+            callee = int(args[0])
+            expr, rtype = call_expr(callee, stack)
+            if rtype is None:
+                emit(f'{expr};')
+            else:
+                tmp = f'_t{len(out)}'
+                emit(f'{ctype(rtype)} {tmp} = {expr};')
+                push(tmp)
+        elif op == 'call_indirect':
+            # e.g. call_indirect (type 2)  or  call_indirect (type $t)
+            tnum = None
+            for a in args:
+                if a.isdigit():
+                    tnum = int(a)
+                    break
+            m = re.search(r'\(type\s+(\d+)\)', s)
+            if m:
+                tnum = int(m.group(1))
+            types = _load_types()
+            ptypes, rtypes = types.get(tnum, ([], [])) if tnum is not None else ([], [])
+            table_index = pop()
+            argc = len(ptypes)
+            cargs = [pop() if stack else '/*missing_arg*/' for _ in range(argc)]
+            cargs.reverse()
+            sig = f"{ctype(rtypes[0]) if len(rtypes)==1 else ('void' if not rtypes else 'int')} (*)({', '.join(ctype(t) for t in ptypes) or 'void'})"
+            call_expr_txt = f"(({sig})table_get({table_index}))({', '.join(cargs)})"
+            if len(rtypes) == 0:
+                emit(f'{call_expr_txt}; /* call_indirect type {tnum} */')
+            else:
+                tmp = f'_t{len(out)}'
+                rt = ctype(rtypes[0]) if len(rtypes)==1 else 'int'
+                emit(f'{rt} {tmp} = {call_expr_txt}; /* call_indirect type {tnum} */')
+                push(tmp)
+        elif op == 'return':
+            if stack and result:
+                emit(f'return {pop()};')
+            else:
+                emit('return;')
+        elif op == 'drop':
+            v = pop(); emit(f'(void)({v});')
+        elif op == 'select':
+            c = pop(); b = pop(); a = pop(); push(f'(({c}) ? ({b}) : ({a}))')
+        elif op.startswith(('i32.load', 'i64.load', 'f32.load', 'f64.load')):
+            addr = pop(); push(load_expr(s, addr))
+        elif op.startswith(('i32.store', 'i64.store', 'f32.store', 'f64.store')):
+            val = pop(); addr = pop(); emit(store_stmt(s, addr, val))
+        elif op in ('i32.add','i64.add','f32.add','f64.add'):
+            b=pop(); a=pop(); push(f'({a} + {b})')
+        elif op in ('i32.sub','i64.sub','f32.sub','f64.sub'):
+            b=pop(); a=pop(); push(f'({a} - {b})')
+        elif op in ('i32.mul','i64.mul','f32.mul','f64.mul'):
+            b=pop(); a=pop(); push(f'({a} * {b})')
+        elif op in ('i32.div_s','i32.div_u','i64.div_s','i64.div_u','f32.div','f64.div'):
+            b=pop(); a=pop(); push(f'({a} / {b})')
+        elif op in ('i32.rem_s','i32.rem_u','i64.rem_s','i64.rem_u'):
+            b=pop(); a=pop(); push(f'({a} % {b})')
+        elif op in ('i32.and','i64.and'):
+            b=pop(); a=pop(); push(f'({a} & {b})')
+        elif op in ('i32.or','i64.or'):
+            b=pop(); a=pop(); push(f'({a} | {b})')
+        elif op in ('i32.xor','i64.xor'):
+            b=pop(); a=pop(); push(f'({a} ^ {b})')
+        elif op in ('i32.shl','i64.shl'):
+            b=pop(); a=pop(); push(f'({a} << {b})')
+        elif op in ('i32.shr_s','i32.shr_u','i64.shr_s','i64.shr_u'):
+            b=pop(); a=pop(); push(f'({a} >> {b})')
+        elif op in ('i32.eq','i64.eq','f32.eq','f64.eq'):
+            b=pop(); a=pop(); push(f'({a} == {b})')
+        elif op in ('i32.ne','i64.ne','f32.ne','f64.ne'):
+            b=pop(); a=pop(); push(f'({a} != {b})')
+        elif op in ('i32.lt_s','i32.lt_u','i64.lt_s','i64.lt_u','f32.lt','f64.lt'):
+            b=pop(); a=pop(); push(f'({a} < {b})')
+        elif op in ('i32.gt_s','i32.gt_u','i64.gt_s','i64.gt_u','f32.gt','f64.gt'):
+            b=pop(); a=pop(); push(f'({a} > {b})')
+        elif op in ('i32.le_s','i32.le_u','i64.le_s','i64.le_u','f32.le','f64.le'):
+            b=pop(); a=pop(); push(f'({a} <= {b})')
+        elif op in ('i32.ge_s','i32.ge_u','i64.ge_s','i64.ge_u','f32.ge','f64.ge'):
+            b=pop(); a=pop(); push(f'({a} >= {b})')
+        elif op in ('i32.eqz','i64.eqz'):
+            a=pop(); push(f'({a} == 0)')
+        elif op in ('f32.neg','f64.neg'):
+            a=pop(); push(f'(-({a}))')
+        elif op == 'f32.abs':
+            a=pop(); push(f'fabsf((float)({a}))')
+        elif op == 'f64.abs':
+            a=pop(); push(f'fabs((double)({a}))')
+        elif op == 'f32.sqrt':
+            a=pop(); push(f'sqrtf((float)({a}))')
+        elif op == 'f64.sqrt':
+            a=pop(); push(f'sqrt((double)({a}))')
+        elif op == 'i32.wrap_i64':
+            a=pop(); push(f'((int32_t)({a}))')
+        elif op in ('i64.extend_i32_s','i64.extend_i32_u'):
+            a=pop(); push(f'((int64_t)({a}))')
+        elif op == 'f32.demote_f64':
+            a=pop(); push(f'((float)({a}))')
+        elif op == 'f64.promote_f32':
+            a=pop(); push(f'((double)({a}))')
+        elif op.startswith(('f32.convert_', 'f64.convert_', 'i32.trunc_', 'i64.trunc_', 'f32.reinterpret_', 'f64.reinterpret_', 'i32.reinterpret_', 'i64.reinterpret_')):
+            a=pop(); push(f'/*{op}*/({a})')
+        elif op == 'br_if':
+            cond = pop(); depth = int(args[0]) if args else 0
+            emit(f'if ({cond}) goto {label_for_depth(depth)};')
+        elif op == 'br':
+            depth = int(args[0]) if args else 0
+            emit(f'goto {label_for_depth(depth)};')
+        elif op == 'br_table':
+            idx = pop(); targets = [label_for_depth(int(a)) for a in args]
+            emit(f'/* br_table {idx} targets: {", ".join(targets)} */')
+        elif op == 'nop':
+            pass
+        elif op == 'unreachable':
+            emit('/* unreachable */')
+        elif op == 'memory.size':
+            push('memory_size()')
+        elif op == 'memory.grow':
+            a=pop(); push(f'memory_grow({a})')
+        else:
+            emit(f'/* TODO: {s} */')
+
+    if result and len(result) == 1 and stack:
+        emit(f'return {pop()};')
+    out.append('}')
+    return '\n'.join(out) + '\n'
+
+def decompile(token, outdir=None):
+    n = resolve(token)
+    lines = func_text(n)
+    name = fname(n)
+    if outdir is None:
+        # default: print WAT for piping/quick use
+        print(f";; func {n} ({name})  [exact WAT]")
+        sys.stdout.write("".join(lines))
+        return None
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    base = f"f{n}" + (f"_{name}" if name != f"f{n}" else "")
+    wat_path = outdir / f"{base}.wat"
+    c_path = outdir / f"{base}.c"
+    wat_path.write_text("".join(lines))
+    c_path.write_text(_wat_to_c(lines, n, name))
+    return c_path, wat_path
+
+
+def gen_names():
+    # Generate src/FUNCTIONS.txt from IL2CPP metadata + wasm table.
+    # Line N contains the name for function N, or empty if unknown.
+    import struct
+
+    d = Path('Build/ThePixelsAreAlive.wasm').read_bytes()
+    def leb(p):
+        n = 0; sh = 0
+        while True:
+            b = d[p]; p += 1; n |= (b & 0x7f) << sh; sh += 7
+            if not (b & 0x80):
+                return n, p
+    p = 8; secs = []
+    while p < len(d):
+        sid = d[p]; p += 1; n, p2 = leb(p); secs.append((sid, p2, n)); p = p2 + n
+    table = []
+    mem = bytearray(4_100_000)
+    for sid, st, n in secs:
+        if sid == 9:
+            q = st; _cnt, q = leb(q); flags, q = leb(q); _op = d[q]; q += 1; _off, q = leb(q); q += 1; vc, q = leb(q)
+            for _ in range(vc):
+                v, q = leb(q); table.append(v)
+        elif sid == 11:
+            q = st; c, q = leb(q)
+            for _ in range(c):
+                flags, q = leb(q)
+                if flags in (0, 2):
+                    if flags == 2:
+                        _mi, q = leb(q)
+                    _op = d[q]; q += 1; off2, q = leb(q); q += 1
+                else:
+                    off2 = None
+                ln, q = leb(q)
+                if off2 is not None:
+                    mem[off2:off2 + ln] = d[q:q + ln]
+                q += ln
+
+    data = Path('Build/ThePixelsAreAlive.data').read_bytes()
+    # metadata blob starts at magic; try to locate it
+    mpos = data.find(b'\xaf\x1b\xb1\xfa')
+    if mpos < 0:
+        sys.exit('IL2CPP metadata magic not found in Build/ThePixelsAreAlive.data')
+    md = data[mpos:]
+    ver = struct.unpack_from('<I', md, 4)[0]
+    if ver != 31:
+        print(f'warning: metadata version {ver}, expected 31; continuing', file=sys.stderr)
+    so, sc = struct.unpack_from('<II', md, 24)
+    sd = md[so:so + sc]
+    def s(i):
+        if i < 0 or i >= len(sd):
+            return ''
+        e = sd.find(b'\0', i)
+        return sd[i:e].decode('utf8', 'replace') if e >= 0 else ''
+
+    io, ic = struct.unpack_from('<II', md, 42 * 4)
+    tdo, tdc = struct.unpack_from('<II', md, 160)
+    mo, mc = struct.unpack_from('<II', md, 48)
+    method_count = mc // 36
+    type_names = {}
+    for ti in range(tdc // 88):
+        base = tdo + ti * 88
+        nameI = struct.unpack_from('<I', md, base)[0]
+        type_names[ti] = s(nameI)
+    method_defs = []
+    for mi in range(method_count):
+        base = mo + mi * 36
+        nameI, declType = struct.unpack_from('<iI', md, base)
+        method_defs.append((s(nameI), declType))
+
+    mods = {}
+    for m in re.finditer(rb'[A-Za-z0-9_.\-]+\.dll\x00', mem):
+        addr = m.start(); name = m.group()[:-1].decode()
+        ptr = struct.pack('<I', addr); r = mem.find(ptr)
+        if r >= 0:
+            vals = struct.unpack_from('<17I', mem, r)
+            if vals[0] == addr and 0 < vals[1] < 200000 and vals[2] < len(mem):
+                mods.setdefault(name, []).append((r, vals))
+
+    cum = 0
+    names_by_method_index = {}
+    for k in range(ic // 40):
+        vals = struct.unpack_from('<10I', md, io + k * 40)
+        name = s(vals[0])
+        mm = mods.get(name)
+        if not mm:
+            continue
+        _r, mv = mm[0]
+        cnt = mv[1]; ptr = mv[2]
+        ptrs = struct.unpack_from('<%dI' % cnt, mem, ptr)
+        for local_i, table_idx in enumerate(ptrs):
+            g = cum + local_i
+            if g < len(method_defs):
+                mname, decl = method_defs[g]
+                tname = type_names.get(decl, f'type{decl}')
+                names_by_method_index[g] = (tname, mname, table_idx)
+        cum += cnt
+
+    table_off = 1
+    func_by_table = {table_off + i: v for i, v in enumerate(table)}
+    func_name = {}
+    for _g, (tname, mname, table_idx) in names_by_method_index.items():
+        if table_idx == 0:
+            continue
+        wasm_func = func_by_table.get(table_idx)
+        if wasm_func is None:
+            continue
+        nm = f'{tname}__{mname}'
+        nm = re.sub(r'[^A-Za-z0-9_]', '_', nm)
+        nm = re.sub(r'_+', '_', nm).strip('_')
+        if not nm:
+            continue
+        func_name.setdefault(wasm_func, nm)
+
+    # make unique
+    from collections import Counter, defaultdict
+    counts = Counter(func_name.values())
+    seen = defaultdict(int)
+    for k in sorted(func_name):
+        v = func_name[k]
+        if counts[v] > 1:
+            seen[v] += 1
+            func_name[k] = f'{v}__{seen[v]}'
+
+    # max func index
+    mx = 0
+    for p in SRC.glob('part_*.wat'):
+        for line in p.open():
+            m = FUNC.match(line)
+            if m:
+                mx = max(mx, int(m.group(1)))
+    lines = [func_name.get(i, '') for i in range(mx + 1)]
+    FNAMES.write_text('\n'.join(lines) + '\n')
+    print(f'wrote {FNAMES} ({len(lines)} lines, {sum(1 for x in lines if x)} named)')
+
+
 if len(sys.argv) == 3 and sys.argv[1] == "extract":
-    extract(int(sys.argv[2]))
+    extract(sys.argv[2])
 elif len(sys.argv) == 2 and sys.argv[1] == "cbuild":
     cbuild()
 elif len(sys.argv) == 3 and sys.argv[1] == "build":
     build(sys.argv[2])
+elif len(sys.argv) == 2 and sys.argv[1] == "names":
+    gen_names()
+elif len(sys.argv) == 3 and sys.argv[1] == "decompile":
+    decompile(sys.argv[2])
+elif len(sys.argv) == 4 and sys.argv[1] == "decompile":
+    res = decompile(sys.argv[2], sys.argv[3])
+    if res:
+        c_path, wat_path = res
+        print(f"wrote {c_path}")
+        print(f"wrote {wat_path}")
 else:
-    sys.exit(__doc__)
+    sys.exit("usage: modtool.py extract <func|name> | cbuild | build <out.wat> | names | decompile <func|name>")

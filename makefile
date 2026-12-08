@@ -22,6 +22,7 @@ split: $(ORIG)
 	wasm2wat $(ORIG) -o build/full.wat
 	python3 -I split_wat.py build/full.wat src
 	rm build/full.wat
+	python3 -I modtool.py names
 
 # cmods/*.c
 build/cmods.stamp: $(CSRC) $(MODS) cmods mods src/INDEX.txt modtool.py
@@ -42,9 +43,17 @@ $(OUT): $(SRC) $(MODS) mods build/cmods.stamp build/trace.flag modtool.py
 	rm build/all.wat
 	wasm-validate $@
 
-# make fn F=1234
+# make fn F=1234   (or F=CameraController_Update)
 fn:
 	python3 -I modtool.py extract $(F)
+
+# decompile a function to WAT (stdout): make decomp F=49429
+decomp:
+	python3 -I modtool.py decompile $(F)
+
+# copy + decompile a function into decompiled/: make decompc F=CameraController_Update
+decompc:
+	python3 -I modtool.py decompile $(F) decompiled
 
 check: $(OUT) $(ORIG)
 	cmp $(OUT) $(ORIG) && echo "identical to original"
@@ -90,4 +99,4 @@ download:
 	done
 	@sed -i 's/\.br"/"/g' index.html
 
-.PHONY: all split fn find check clean git FORCE run download
+.PHONY: all split fn names decomp decompc check clean git FORCE run download

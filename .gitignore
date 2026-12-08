@@ -2,3 +2,4 @@ build/
 Build/
 TemplateData/
 src/
+__pycache__/
