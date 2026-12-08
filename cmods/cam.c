@@ -5,7 +5,7 @@ void fCameraController_Update(int self, int methodInfo) {
     float oldMaxOrtho = *maxOrtho;
 
     #define PATCHED_MAX_ORTHO 1.0e30f
-    *maxOrtho = PATCHED_MAX_ORTHO;
+    *maxOrtho = 400.0;
     origCameraController_Update(self, methodInfo);
 
     *maxOrtho = oldMaxOrtho;
