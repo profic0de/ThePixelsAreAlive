@@ -69,13 +69,20 @@ def resolve(token):
     token = str(token)
     if re.fullmatch(r"\d+", token):
         return int(token)
-    _, by_name = load_names()
-    if token in by_name:
-        return by_name[token]
-    # allow f1234 / g1234 style
     m = re.fullmatch(r"[fg](\d+)", token)
     if m:
         return int(m.group(1))
+    # fast name lookup (line number is func index+1)
+    if FNAMES.exists():
+        try:
+            r = subprocess.run(['grep', '-n', '-m1', '-x', token, str(FNAMES)], capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout:
+                return int(r.stdout.split(':', 1)[0]) - 1
+        except Exception:
+            pass
+    _, by_name = load_names()
+    if token in by_name:
+        return by_name[token]
     sys.exit(f"unknown function: {token} (use a number or a name from {FNAMES})")
 
 
@@ -163,6 +170,7 @@ def cbuild():
 
     # parse the module: imports (in order), exports, function bodies, types
     imports, export_of, funcs, cur, mod_globals, mod_types = [], {}, [], None, {}, {}
+    gmap_imports = {}
     for line in wat:
         if m := re.match(r'\s*\(type \(;(\d+);\)\s*\(func(.*)\)\)\s*$', line):
             n = int(m.group(1)); ts = m.group(2)
@@ -175,8 +183,18 @@ def cbuild():
             mod_types[n] = (tuple(params), tuple(results))
         elif m := re.match(r'  \(import "env" "(\w+)" \(func', line):
             imports.append(m[1])
-        elif m := re.match(r'  \(import "env" "(\w+)" \(global', line):
-            sys.exit(f"global {m[1]} is declared (GLOBAL_DECLARE) but never defined (GLOBAL_DEFINE)")
+        elif m := re.match(r'  \(import "env" "(\w+)" \(global(?: \(;([0-9]+);\))?', line):
+            gname = m.group(1)
+            gidx = int(m.group(2)) if m.group(2) is not None else None
+            if gname == 'g0':
+                # allow importing game stack pointer global; map to game global 0
+                if gidx is not None:
+                    gmap_imports[gidx] = 0
+                else:
+                    # will be handled by name-only fallback below
+                    gmap_imports['g0'] = 0
+            else:
+                sys.exit(f"global {gname} is declared (GLOBAL_DECLARE) but never defined (GLOBAL_DEFINE)")
         elif line.startswith("  (import"):
             sys.exit(f"unsupported import in C mod: {line.strip()}")
         elif m := re.match(r'  \(export "(\w+)" \(func (\d+)\)', line):
@@ -206,6 +224,10 @@ def cbuild():
     # globals are appended after the game's
     n_game = sum(1 for l in (SRC / "tail.wat").open() if l.startswith("  (global "))
     gmap = {0: 0} | {j: n_game + j - 1 for j in mod_globals if j}
+    # imported globals (e.g. g0) map to game globals
+    for k,v in gmap_imports.items():
+        if isinstance(k, int):
+            gmap[k] = v
 
     # decide each function's index in the final module
     base = max(b for _, _, b in index()) + 1
@@ -284,7 +306,7 @@ def cbuild():
             if re.search(r"ref\.func|memory\.init|data\.drop|table\.", line):
                 sys.exit(f"C mod uses something unsupported: {line.strip()}")
             line = re.sub(r"\b(global\.(?:get|set) )(\d+)\b",
-                          lambda m: f"{m[1]}{gmap[int(m[2])]}", line)
+                          lambda m: f"{m[1]}{gmap.get(int(m[2]), int(m[2]))}", line)
             line = re.sub(r"\b(call )(\d+)\b",
                           lambda m: f"{m[1]}{imp_target[int(m[2])] if int(m[2]) < len(imports) else target[int(m[2])]}",
                           line)
@@ -389,43 +411,113 @@ def build(out_path):
 
 
 
-def _load_sigs():
-    # lazily build func_index -> (params, results)
-    cache = getattr(_load_sigs, "cache", None)
-    if cache is not None:
-        return cache
+SIGS_CACHE = SRC / "SIGS.txt"
+
+def _parse_sig_str(s):
+    params = []
+    for mm in re.finditer(r'\(param(?:\s+\$[^\s\)]+)?((?:\s+[if][0-9]+)+)\)', s):
+        params.extend(mm.group(1).split())
+    results = []
+    for mm in re.finditer(r'\(result((?:\s+[if][0-9]+)+)\)', s):
+        results.extend(mm.group(1).split())
+    return params, results
+
+def build_sigs_cache():
     sigs = {}
-    # imports
     for line in (SRC / 'head.wat').open():
         m = re.match(r'\s*\(import\s+"[^"]+"\s+"[^"]+"\s+\(func \(;(\d+);\)\s*(?:\(type \d+\)\s*)?(.*)\)\)\s*$', line)
         if m:
-            n = int(m.group(1))
-            s = m.group(2)
-            params = []
-            for mm in re.finditer(r'\(param(?:\s+\$[^\s\)]+)?((?:\s+[if][0-9]+)+)\)', s):
-                params.extend(mm.group(1).split())
-            results = []
-            for mm in re.finditer(r'\(result((?:\s+[if][0-9]+)+)\)', s):
-                results.extend(mm.group(1).split())
-            sigs[n] = (params, results)
+            sigs[int(m.group(1))] = _parse_sig_str(m.group(2))
         elif line.startswith('  (func'):
             break
-    # defined funcs
     for p in sorted(SRC.glob('part_*.wat')):
         for line in p.open():
             m = re.match(r'\s*\(func \(;(\d+);\)\s*(?:\(type \d+\)\s*)?(.*)$', line)
             if m:
-                n = int(m.group(1))
-                s = m.group(2)
-                params = []
-                for mm in re.finditer(r'\(param(?:\s+\$[^\s\)]+)?((?:\s+[if][0-9]+)+)\)', s):
-                    params.extend(mm.group(1).split())
-                results = []
-                for mm in re.finditer(r'\(result((?:\s+[if][0-9]+)+)\)', s):
-                    results.extend(mm.group(1).split())
-                sigs[n] = (params, results)
+                sigs[int(m.group(1))] = _parse_sig_str(m.group(2))
+    # precompute safe structural names once (may use IL2CPP metadata; ok during split/cache build)
+    meta = {}
+    try:
+        meta = _load_il2cpp_method_meta()
+    except Exception:
+        meta = {}
+    lines = []
+    for n in sorted(sigs):
+        p,r = sigs[n]
+        names = [f'a{i}' for i in range(len(p))]
+        m = meta.get(n)
+        if m and len(p) > 0:
+            is_static = m['is_static']
+            decl = m['decl_param_count']
+            expected = decl + (0 if is_static else 1) + 1
+            if len(p) == expected:
+                if not is_static:
+                    names[0] = 'self'
+                names[-1] = 'method'
+        lines.append(str(n) + ':' + ','.join(p) + '->' + ','.join(r) + '|' + ','.join(names))
+    SIGS_CACHE.write_text('\n'.join(lines) + '\n')
     _load_sigs.cache = sigs
     return sigs
+
+def _load_sigs():
+    cache = getattr(_load_sigs, "cache", None)
+    if cache is not None:
+        return cache
+    if SIGS_CACHE.exists():
+        sigs = {}
+        name_cache = {}
+        for raw in SIGS_CACHE.open():
+            line = raw.rstrip('\n')
+            if not line or ':' not in line:
+                continue
+            left, rest = line.split(':', 1)
+            if not left.isdigit():
+                continue
+            n = int(left)
+            sig_part, _, names_part = rest.partition('|')
+            p, _, r = sig_part.partition('->')
+            params = [x for x in p.split(',') if x]
+            results = [x for x in r.split(',') if x]
+            sigs[n] = (params, results)
+            if names_part:
+                name_cache[n] = [x for x in names_part.split(',')]
+        _load_sigs.cache = sigs
+        _load_sigs.name_cache = name_cache
+        return sigs
+    sigs = build_sigs_cache()
+    # build_sigs_cache sets cache; also load names from file it wrote
+    try:
+        name_cache = {}
+        for raw in SIGS_CACHE.open():
+            line = raw.rstrip('\n')
+            if not line or ':' not in line:
+                continue
+            left, rest = line.split(':', 1)
+            if not left.isdigit():
+                continue
+            n = int(left)
+            _, _, names_part = rest.partition('|')
+            if names_part:
+                name_cache[n] = [x for x in names_part.split(',')]
+        _load_sigs.name_cache = name_cache
+    except Exception:
+        _load_sigs.name_cache = {}
+    return sigs
+
+def lookup_sig(n):
+    if not SIGS_CACHE.exists():
+        build_sigs_cache()
+    line = _cache_lookup_line(SIGS_CACHE, n)
+    if line is None:
+        return ([], [], [])
+    _, rest = line.split(':', 1)
+    sig_part, _, names_part = rest.partition('|')
+    p, _, r = sig_part.partition('->')
+    params = [x for x in p.split(',') if x]
+    results = [x for x in r.split(',') if x]
+    names = [x for x in names_part.split(',')] if names_part else []
+    # keep empty placeholders as empty (caller decides)
+    return (params, results, names)
 
 
 def _load_types():
@@ -450,6 +542,203 @@ def _load_types():
                 pass
     _load_types.cache = types
     return types
+
+
+def _collect_called_funcs(lines):
+    calls = []
+    for line in lines[1:]:
+        s = line.strip()
+        if not s or s.startswith(';;'):
+            continue
+        if ';;' in s:
+            s = s.split(';;', 1)[0].strip()
+        m = re.match(r'call\s+(\d+)', s)
+        if m:
+            calls.append(int(m.group(1)))
+    # preserve order, unique
+    seen=set(); out=[]
+    for c in calls:
+        if c in seen: continue
+        seen.add(c); out.append(c)
+    return out
+
+
+CALLS_CACHE = SRC / "CALLS.txt"
+
+def build_calls_cache():
+    calls = {}
+    callers = {}
+    for p in sorted(SRC.glob('part_*.wat')):
+        cur = None
+        for line in p.open():
+            m = FUNC.match(line)
+            if m:
+                cur = int(m.group(1))
+                calls.setdefault(cur, [])
+                continue
+            if cur is None:
+                continue
+            s = line.strip()
+            if not s:
+                continue
+            if ';;' in s:
+                s = s.split(';;', 1)[0].strip()
+            cm = re.match(r'call\s+(\d+)', s)
+            if cm:
+                callee = int(cm.group(1))
+                calls.setdefault(cur, []).append(callee)
+                callers.setdefault(callee, set()).add(cur)
+    # normalize + write compact text cache: func:callee,callee|caller,caller
+    lines_out = []
+    keys = sorted(set(calls) | set(callers))
+    for n in keys:
+        cs = []
+        seen=set()
+        for c in calls.get(n, []):
+            if c in seen: continue
+            seen.add(c); cs.append(str(c))
+        rs = sorted(callers.get(n, set()))
+        lines_out.append(str(n) + ':' + ','.join(cs) + '|' + ','.join(str(x) for x in rs))
+    CALLS_CACHE.write_text('\n'.join(lines_out) + '\n')
+    return CALLS_CACHE
+
+def _cache_lookup_line(path, n):
+    if not path.exists():
+        return None
+    prefix = f"{n}:"
+    # fast external grep; fall back to python scan
+    try:
+        r = subprocess.run(['grep', '-m1', f'^{n}:', str(path)], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.startswith(prefix):
+            return r.stdout.rstrip('\n')
+    except Exception:
+        pass
+    with path.open() as f:
+        for line in f:
+            if line.startswith(prefix):
+                return line.rstrip('\n')
+    return None
+
+def load_calls_cache():
+    calls = {}
+    callers = {}
+    if not CALLS_CACHE.exists():
+        build_calls_cache()
+    for raw in CALLS_CACHE.open():
+        line = raw.rstrip('\n')
+        if not line or ':' not in line:
+            continue
+        left, rest = line.split(':', 1)
+        if not left.isdigit():
+            continue
+        n = int(left)
+        call_s, _, caller_s = rest.partition('|')
+        calls[n] = [int(x) for x in call_s.split(',') if x] if call_s else []
+        callers[n] = [int(x) for x in caller_s.split(',') if x] if caller_s else []
+    return calls, callers
+
+def lookup_calls(n):
+    if not CALLS_CACHE.exists():
+        build_calls_cache()
+    line = _cache_lookup_line(CALLS_CACHE, n)
+    if line is None:
+        return None, None
+    _, rest = line.split(':', 1)
+    call_s, _, caller_s = rest.partition('|')
+    calls = [int(x) for x in call_s.split(',') if x] if call_s else []
+    callers = [int(x) for x in caller_s.split(',') if x] if caller_s else []
+    return calls, callers
+
+
+def name_at(n):
+    try:
+        r = subprocess.run(['sed', '-n', f'{n+1}p', str(FNAMES)], capture_output=True, text=True)
+        if r.returncode == 0:
+            nm = r.stdout.rstrip('\n')
+            return nm if nm else f"f{n}"
+    except Exception:
+        pass
+    names, _ = load_names()
+    return names[n] if 0 <= n < len(names) and names[n] else f"f{n}"
+
+def lookup_param_names(n):
+    if not PARAM_NAMES.exists():
+        return []
+    line = _cache_lookup_line(PARAM_NAMES, n)
+    if line is None:
+        # try by name
+        nm = name_at(n)
+        if nm and nm != f'f{n}':
+            line = _cache_lookup_line(PARAM_NAMES, nm) if False else None
+            if line is None:
+                try:
+                    r = subprocess.run(['grep', '-m1', f'^{re.escape(nm)}|', str(PARAM_NAMES)], capture_output=True, text=True)
+                    if r.returncode == 0 and r.stdout.strip():
+                        line = r.stdout.rstrip('\n')
+                except Exception:
+                    pass
+    if line is None:
+        return []
+    _, right = line.split('|', 1)
+    names = [p.strip() for p in right.split(',')]
+    return [re.sub(r'[^A-Za-z0-9_]', '_', p) or '' for p in names]
+
+
+def inspect(token):
+    n = resolve(token)
+    params, results, auto_names = lookup_sig(n)
+    name = name_at(n)
+    pnames = lookup_param_names(n)
+    if not auto_names:
+        auto_names = [f'a{i}' for i in range(len(params))]
+    # render param names
+    rendered=[]
+    for i,t in enumerate(params):
+        nm=''
+        if i < len(pnames) and pnames[i]:
+            nm = re.sub(r'[^A-Za-z0-9_]', '_', str(pnames[i]))
+            if nm and not re.match(r'^[A-Za-z_]', nm): nm='p_'+nm
+        if not nm and i < len(auto_names) and auto_names[i]:
+            nm = auto_names[i]
+        rendered.append((nm or f'a{i}', t))
+
+    called, callers_u = lookup_calls(n)
+    if called is None or callers_u is None:
+        # fallback if cache is missing/partial
+        lines = func_text(n)
+        called = _collect_called_funcs(lines)
+        callers=[]
+        for p in sorted(SRC.glob('part_*.wat')):
+            cur=None
+            for i,line in enumerate(p.open(),1):
+                m = FUNC.match(line)
+                if m: cur=int(m.group(1))
+                if re.search(rf'\bcall {n}\b', line) and cur is not None and cur!=n:
+                    callers.append(cur)
+        seen=set(); callers_u=[]
+        for c in callers:
+            if c in seen: continue
+            seen.add(c); callers_u.append(c)
+
+    def ctype(t):
+        return {'i32':'int','i64':'long long','f32':'float','f64':'double'}.get(t,t)
+    ret = ctype(results[0]) if len(results)==1 else ('void' if not results else f"multi({', '.join(results)})")
+    print(f"func {n}: {name}")
+    print(f"sig: {ret} ({', '.join((ctype(t)+' '+nm) for nm,t in rendered) if rendered else 'void'})")
+    print(f"params: {len(rendered)}")
+    for i,(nm,t) in enumerate(rendered):
+        print(f"  [{i}] {ctype(t)} {nm}")
+    print(f"returns: {ret}")
+    print(f"calls ({len(called)}):")
+    for c in called:
+        cn = name_at(c)
+        ps,rs,_an = lookup_sig(c)
+        r = ctype(rs[0]) if len(rs)==1 else ('void' if not rs else 'multi')
+        print(f"  - {c} {cn} ({', '.join(ctype(x) for x in ps)}) -> {r}")
+    print(f"called by ({len(callers_u)}):")
+    for c in callers_u:
+        cn = name_at(c)
+        print(f"  - {c} {cn}")
 
 
 def _wat_to_c(lines, func_index, name):
@@ -486,7 +775,7 @@ def _wat_to_c(lines, func_index, name):
 
 
     param_name_map = load_param_names().get(func_index, [])
-    auto_names = _safe_param_placeholders(func_index, params)
+    auto_names = (getattr(_load_sigs, 'name_cache', {}) or {}).get(func_index) or [f'a{i}' for i in range(len(params))]
 
     def ctype(t):
         return {'i32': 'int', 'i64': 'long long', 'f32': 'float', 'f64': 'double'}.get(t, t)
@@ -512,13 +801,32 @@ def _wat_to_c(lines, func_index, name):
             return lname(int(tok))
         return str(tok).lstrip('$').replace('.', '_').replace('-', '_')
 
-    names, _ = load_names()
     sigs = _load_sigs()
+    sig_name_cache = getattr(_load_sigs, 'name_cache', {})
+    all_param_names = load_param_names()
+
+    def callee_param_names(callee):
+        ptypes, _rtypes = sigs.get(int(callee), ([], []))
+        mapped = all_param_names.get(int(callee), [])
+        auto = sig_name_cache.get(int(callee)) or [f'a{i}' for i in range(len(ptypes))]
+        outn = []
+        for i in range(len(ptypes)):
+            nm = ''
+            if i < len(mapped) and mapped[i]:
+                nm = re.sub(r'[^A-Za-z0-9_]', '_', str(mapped[i]))
+                if nm and not re.match(r'^[A-Za-z_]', nm):
+                    nm = 'p_' + nm
+            if not nm and i < len(auto) and auto[i]:
+                nm = auto[i]
+            outn.append(nm or f'a{i}')
+        return outn
 
     def fn(n):
         n = int(n)
-        # cmod import symbol is always g<number>
-        return f'g{n}'
+        nm = name_at(n)
+        if nm.startswith('f') and nm[1:].isdigit():
+            return f'g{n}'
+        return f'g{nm}'
 
     used_globals = set()
     used_calls = []
@@ -552,8 +860,10 @@ def _wat_to_c(lines, func_index, name):
             uses_memory_size = True
         if s.startswith('memory.grow'):
             uses_memory_grow = True
-    # game globals other than g0 (stack pointer) are not accessible from cmods
+    # game globals other than g0 (stack pointer) are not accessible from cmods.
+    # g0 is only safe to auto-model when we detect a simple stack-frame prologue/epilogue.
     bad_globals = sorted(g for g in used_globals if g != 0)
+    uses_g0_raw = (0 in used_globals)
     can_full_cmod = (not uses_unsupported) and (not bad_globals)
 
     def call_expr(callee, stack):
@@ -561,7 +871,16 @@ def _wat_to_c(lines, func_index, name):
         argc = len(ptypes)
         args = [stack.pop() if stack else '/*missing_arg*/' for _ in range(argc)]
         args.reverse()
-        expr = f"{fn(callee)}({', '.join(args)})"
+        names_for_call = callee_param_names(callee)
+        rendered = []
+        for i, a in enumerate(args):
+            nm = names_for_call[i] if i < len(names_for_call) else f'a{i}'
+            # show param name when it's meaningful (not plain aN)
+            if re.fullmatch(r'a\d+', nm):
+                rendered.append(a)
+            else:
+                rendered.append(f'/*{nm}=*/{a}')
+        expr = f"{fn(callee)}({', '.join(rendered)})"
         if len(rtypes) == 0:
             return expr, None
         if len(rtypes) == 1:
@@ -572,15 +891,24 @@ def _wat_to_c(lines, func_index, name):
     ret = ctype(result[0]) if len(result) == 1 else ('void' if not result else 'void /*multi-value*/')
     param_decls = ', '.join(f'{ctype(t)} {pname(i)}' for i, t in enumerate(params)) or 'void'
     safe = name if name else str(func_index)
-    sym = name if name else str(func_index)
+    # export must be f<funcIndex> or f<Name> that resolves to this func index.
+    # If name is unknown (f123), avoid ff123.
+    if name and name != f'f{func_index}':
+        sym = name
+        orig_sym = name
+    else:
+        sym = str(func_index)
+        orig_sym = str(func_index)
     call_args = ', '.join(pname(i) for i in range(len(params)))
     ret_kw = 'return ' if ret != 'void' else ''
 
 
     # detect simple stack-frame prologue:
     # global.get 0; i32.const N; i32.sub; local.tee X; global.set 0
+    # or: global.get 0; i32.const -N; i32.add; local.tee X; global.set 0
     frame_local = None
     frame_size = None
+    frame_mode = None  # 'sub' or 'addneg'
     if 0 in used_globals:
         for i in range(body_start, len(lines)):
             st = lines[i].strip().split(';;')[0].strip()
@@ -595,12 +923,18 @@ def _wat_to_c(lines, func_index, name):
                         seq.append(sj)
                     j += 1
                 if len(seq) >= 5:
-                    m1 = re.match(r'i32\.const (\d+)$', seq[1] or '')
+                    m1 = re.match(r'i32\.const (-?\d+)$', seq[1] or '')
                     m3 = re.match(r'local\.tee (\d+)$', seq[3] or '')
-                    if m1 and seq[2] == 'i32.sub' and m3 and seq[4] == 'global.set 0':
-                        frame_size = int(m1.group(1))
-                        frame_local = int(m3.group(1))
-                        break
+                    if m1 and m3 and seq[4] == 'global.set 0':
+                        n = int(m1.group(1))
+                        if seq[2] == 'i32.sub' and n > 0:
+                            frame_size = n; frame_local = int(m3.group(1)); frame_mode = 'sub'; break
+                        if seq[2] == 'i32.add' and n < 0:
+                            frame_size = -n; frame_local = int(m3.group(1)); frame_mode = 'addneg'; break
+
+    # If g0 is used but no simple frame prologue was detected, don't emit broken g0 code.
+    if uses_g0_raw and frame_local is None:
+        can_full_cmod = False
 
     if can_full_cmod:
         out.append(f'// {func_index} ({name}) - auto-decompiled cmod')
@@ -610,8 +944,6 @@ def _wat_to_c(lines, func_index, name):
         out.append('// Verify behavior against the .wat before relying on it.')
         out.append('#include "mod.h"')
         out.append('')
-        if 0 in used_globals and frame_local is None:
-            out.append('GLOBAL_DECLARE(g0); /* wasm stack pointer global */')
         # game function imports
         seen = set()
         for c in used_calls:
@@ -619,13 +951,14 @@ def _wat_to_c(lines, func_index, name):
                 continue
             seen.add(c)
             if c not in sigs:
-                out.append(f'extern void g{c}(void); /* func {c}: unknown signature */')
+                out.append(f'extern void {fn(c)}(void); /* func {c}: unknown signature */')
                 continue
             ptypes, rtypes = sigs[c]
             r = ctype(rtypes[0]) if len(rtypes) == 1 else ('void' if not rtypes else 'int /*multi*/')
-            ps = ', '.join(ctype(t) for t in ptypes) or 'void'
-            nm = names[c] if 0 <= c < len(names) and names[c] else f'func_{c}'
-            out.append(f'extern {r} g{c}({ps}); /* {nm} */')
+            pnames = callee_param_names(c)
+            ps = ', '.join(f'{ctype(t)} {pnames[i]}' for i, t in enumerate(ptypes)) or 'void'
+            nm = name_at(c)
+            out.append(f'extern {r} {fn(c)}({ps}); /* {c} {name_at(c)} */')
         if used_math:
             for msym in sorted(used_math):
                 if msym in ('fabsf','sqrtf'):
@@ -634,19 +967,16 @@ def _wat_to_c(lines, func_index, name):
                     out.append(f'extern double {msym}(double);')
         out.append('')
         out.append(f'{ret} f{sym}({param_decls}) {{')
-        if 0 in used_globals and frame_local is None:
-            out.append('  int g0v = 0;')
-            out.append('  GLOBAL_GET(g0, g0v);')
         if frame_local is not None:
-            out.append(f'  unsigned char _frame[{frame_size}];')
-            out.append(f'  int _framep = (int)(unsigned long)(void*)_frame;')
-            out.append('  int g0v = _framep; /* wasm stack pointer (frame model) */')
+            out.append(f'\tunsigned char _frame[{frame_size}];')
+            out.append(f'\tint _framep = (int)(unsigned long)(void*)_frame;')
+            out.append('\tint g0v = _framep; /* wasm stack pointer (frame model) */')
         for i, t in enumerate(local_types):
             if i < len(params):
                 continue
             if frame_local is not None and i == frame_local:
                 continue
-            out.append(f'  {ctype(t)} {lname(i)} = 0;')
+            out.append(f'\t{ctype(t)} {lname(i)} = 0;')
         out.append('')
     else:
         out.append(f'// {func_index} ({name}) - decompiled reference')
@@ -655,10 +985,10 @@ def _wat_to_c(lines, func_index, name):
         out.append('// Uses wasm features not safely auto-translatable to cmod C (non-g0 globals,')
         out.append('// call_indirect/table, etc.). Drop-in hook keeps original behavior; reference below.')
         out.append('')
-        out.append(f'extern {ret} orig{sym}({param_decls});')
+        out.append(f'extern {ret} orig{orig_sym}({param_decls});')
         out.append('')
         out.append(f'{ret} f{sym}({param_decls}) {{')
-        out.append(f'    {ret_kw}orig{sym}({call_args});')
+        out.append(f'    {ret_kw}orig{orig_sym}({call_args});')
         out.append('}')
         out.append('')
         out.append('// Decompiled reference (best-effort pseudocode, NOT compilable):')
@@ -682,8 +1012,10 @@ def _wat_to_c(lines, func_index, name):
                 continue
             ptypes, rtypes = sigs[c]
             r = ctype(rtypes[0]) if len(rtypes) == 1 else ('void' if not rtypes else 'int /*multi*/')
-            ps = ', '.join(ctype(t) for t in ptypes) or 'void'
-            out.append(f'//   {r} {fn(c)}({ps}); // func {c}')
+            pnames = callee_param_names(c)
+            ps = ', '.join(f'{ctype(t)} {pnames[i]}' for i, t in enumerate(ptypes)) or 'void'
+            nm = name_at(c)
+            out.append(f'//   {r} {fn(c)}({ps}); // {c} {nm}')
         for i, t in enumerate(local_types):
             if i < len(params):
                 continue
@@ -710,10 +1042,12 @@ def _wat_to_c(lines, func_index, name):
                         seq.append(sj); idxs.append(j)
                     j += 1
                 # prologue
-                if len(seq) >= 5 and re.match(r'i32\.const (\d+)$', seq[1] or '') and seq[2]=='i32.sub' and seq[3]==f'local.tee {frame_local}' and seq[4]=='global.set 0':
-                    for k in idxs[:5]: state['skip_lines'].add(k)
-                    break
-        # epilogue(s): local.get frame; i32.const size; i32.add; global.set 0
+                if len(seq) >= 5 and re.match(r'i32\.const (-?\d+)$', seq[1] or '') and seq[3]==f'local.tee {frame_local}' and seq[4]=='global.set 0':
+                    n = int(re.match(r'i32\.const (-?\d+)$', seq[1]).group(1))
+                    if (seq[2]=='i32.sub' and n == frame_size) or (seq[2]=='i32.add' and n == -frame_size):
+                        for k in idxs[:5]: state['skip_lines'].add(k)
+                        break
+        # epilogue(s): local.get frame; i32.const size; i32.add; global.set 0  (or -size/sub)
         for i in range(body_start, len(lines)):
             st = lines[i].strip().split(';;')[0].strip()
             if st == f'local.get {frame_local}':
@@ -724,14 +1058,18 @@ def _wat_to_c(lines, func_index, name):
                     if sj:
                         seq.append(sj); idxs.append(j)
                     j += 1
-                if len(seq)>=4 and seq[1]==f'i32.const {frame_size}' and seq[2]=='i32.add' and seq[3]=='global.set 0':
-                    for k in idxs[:4]: state['skip_lines'].add(k)
+                if len(seq)>=4 and seq[3]=='global.set 0':
+                    n2 = None
+                    m2 = re.match(r'i32\.const (-?\d+)$', seq[1] or '')
+                    if m2: n2 = int(m2.group(1))
+                    if (seq[2]=='i32.add' and n2 == frame_size) or (seq[2]=='i32.sub' and n2 == -frame_size):
+                        for k in idxs[:4]: state['skip_lines'].add(k)
 
     def emit(s=''):
         if can_full_cmod:
-            out.append(('  ' * indent) + s)
+            out.append(('\t' * indent) + s)
         else:
-            out.append('//' + ('  ' * indent) + (' ' + s if s else ''))
+            out.append('//' + ('\t' * indent) + (' ' + s if s else ''))
 
     def pop():
         return stack.pop() if stack else '/*empty*/'
@@ -801,15 +1139,24 @@ def _wat_to_c(lines, func_index, name):
         if m:
             cond = pop(); uid += 1
             lab = f'if_{uid}'; end_lab = f'{lab}_end'
-            ctrl_stack.append({'kind': 'if', 'label': lab, 'end_label': end_lab, 'stack_depth': len(stack), 'result': m.group(1), 'else': False})
+            rtype = m.group(1)
+            temp = None
+            if rtype:
+                temp = f'_ifres{uid}'
+                emit(f'{ctype(rtype)} {temp} = 0;')
+            ctrl_stack.append({'kind': 'if', 'label': lab, 'end_label': end_lab, 'stack_depth': len(stack), 'result': rtype, 'result_temp': temp, 'else': False})
             emit(f'if ({cond}) {{')
             indent += 1
             continue
         if s == 'else':
             if ctrl_stack and ctrl_stack[-1]['kind'] == 'if':
-                sd = ctrl_stack[-1]['stack_depth']
+                info = ctrl_stack[-1]
+                sd = info['stack_depth']
+                if info.get('result') and len(stack) > sd:
+                    val = pop()
+                    emit(f"{info['result_temp']} = ({ctype(info['result'])})({val});")
                 del stack[sd:]
-                ctrl_stack[-1]['else'] = True
+                info['else'] = True
             indent = max(1, indent - 1)
             emit('} else {')
             indent += 1
@@ -826,7 +1173,16 @@ def _wat_to_c(lines, func_index, name):
                 emit('}')
                 emit(f'{info["end_label"]}:;')
             else:
-                emit('}')
+                if info.get('result'):
+                    sd = info['stack_depth']
+                    if len(stack) > sd:
+                        val = pop()
+                        emit(f"{info['result_temp']} = ({ctype(info['result'])})({val});")
+                    del stack[sd:]
+                    emit('}')
+                    push(info['result_temp'])
+                else:
+                    emit('}')
             continue
 
         parts = [p for p in s.replace('(', ' ( ').replace(')', ' ) ').split() if p not in ('(', ')')]
@@ -871,6 +1227,7 @@ def _wat_to_c(lines, func_index, name):
             push(args[0] if args else '0')
         elif op == 'call':
             callee = int(args[0])
+            used_calls.append(callee)
             expr, rtype = call_expr(callee, stack)
             if can_full_cmod and 0 in used_globals and frame_local is None:
                 emit('GLOBAL_SET(g0, g0v);')
@@ -991,13 +1348,15 @@ def _wat_to_c(lines, func_index, name):
         elif op.startswith(('f32.convert_', 'f64.convert_', 'i32.trunc_', 'i64.trunc_')):
             a=pop(); push(f'/*{op}*/({a})')
         elif op == 'br_if':
-            cond = pop(); depth = int(args[0]) if args else 0
+            cond = pop(); depth = int(next((a for a in args if re.fullmatch(r'-?\d+', str(a))), '0'))
             emit(f'if ({cond}) goto {label_for_depth(depth)};')
         elif op == 'br':
-            depth = int(args[0]) if args else 0
+            depth = int(next((a for a in args if re.fullmatch(r'-?\d+', str(a))), '0'))
             emit(f'goto {label_for_depth(depth)};')
         elif op == 'br_table':
-            idx = pop(); targets = [label_for_depth(int(a)) for a in args]
+            idx = pop()
+            depths = [int(a) for a in args if re.fullmatch(r'-?\d+', str(a))]
+            targets = [label_for_depth(d) for d in depths]
             emit(f'/* br_table {idx} targets: {", ".join(targets)} */')
         elif op == 'nop':
             pass
@@ -1026,7 +1385,19 @@ def _ensure_param_placeholders(func_index, quiet=True):
     # Safely add a wasm-signature-based placeholder entry to PARAMS.txt if missing.
     # Never overwrites existing/manual names.
     n = func_index
-    nm = fname(n)
+    nm = name_at(n)
+    # fast existence check
+    if PARAM_NAMES.exists():
+        line = _cache_lookup_line(PARAM_NAMES, n)
+        if line is None and nm and nm != f'f{n}':
+            try:
+                r = subprocess.run(['grep', '-m1', f'^{re.escape(nm)}|', str(PARAM_NAMES)], capture_output=True, text=True)
+                if r.returncode == 0 and r.stdout.strip():
+                    line = r.stdout.rstrip('\n')
+            except Exception:
+                line = None
+        if line is not None:
+            return False
     existing = load_param_names()
     if n in existing:
         return False
@@ -1294,7 +1665,13 @@ def _safe_param_placeholders(func_index, param_types):
     names = [f'a{i}' for i in range(n)]
     if n == 0:
         return names
-    meta = _load_il2cpp_method_meta().get(func_index)
+    # Fast path for inspect: only consult IL2CPP metadata if this func is in metadata map.
+    # _load_il2cpp_method_meta is expensive and can parse wasm/data.
+    meta = None
+    try:
+        meta = _load_il2cpp_method_meta().get(func_index)
+    except Exception:
+        meta = None
     if not meta:
         return names
     is_static = meta['is_static']
@@ -1561,5 +1938,13 @@ elif len(sys.argv) == 4 and sys.argv[1] == "decompile":
         c_path, wat_path = res
         print(f"wrote {c_path}")
         print(f"wrote {wat_path}")
+elif len(sys.argv) == 3 and sys.argv[1] == "inspect":
+    inspect(sys.argv[2])
+elif len(sys.argv) == 2 and sys.argv[1] == "calls":
+    p = build_calls_cache()
+    print(f"wrote {p}")
+elif len(sys.argv) == 2 and sys.argv[1] == "sigs":
+    build_sigs_cache()
+    print(f"wrote {SIGS_CACHE}")
 else:
     sys.exit("usage: modtool.py extract <func|name> | cbuild | build <out.wat> | names | params | decompile <func|name> [outdir]")

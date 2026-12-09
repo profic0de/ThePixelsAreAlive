@@ -17,3 +17,7 @@ static inline void __str_cpy(char *b, const char *s, int n) {
 // *laughing out loud*
 #define true 1
 #define false 0
+
+GLOBAL_DECLARE(trace_on);
+#define trace_on trace_on
+#define print(str) do { char _str[sizeof(str)]; STR(_str, str); log(_str); } while (0)

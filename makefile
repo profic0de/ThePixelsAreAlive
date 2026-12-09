@@ -24,6 +24,8 @@ split: $(ORIG)
 	rm build/full.wat
 	python3 -I modtool.py names
 	python3 -I modtool.py params --all-named
+	python3 -I modtool.py calls
+	python3 -I modtool.py sigs
 
 # cmods/*.c
 build/cmods.stamp: $(CSRC) $(MODS) cmods mods src/INDEX.txt modtool.py
@@ -60,6 +62,9 @@ fn_c:
 # usage: make params F=CameraController_Update   (or F="49429 3419", or --all-named)
 params:
 	python3 -I modtool.py params $(F)
+
+fn_get:
+	@python3 -I modtool.py inspect $(F)
 
 check: $(OUT) $(ORIG)
 	cmp $(OUT) $(ORIG) && echo "identical to original"
