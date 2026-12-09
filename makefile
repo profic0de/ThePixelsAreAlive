@@ -23,6 +23,7 @@ split: $(ORIG)
 	python3 -I split_wat.py build/full.wat src
 	rm build/full.wat
 	python3 -I modtool.py names
+	python3 -I modtool.py params --all-named
 
 # cmods/*.c
 build/cmods.stamp: $(CSRC) $(MODS) cmods mods src/INDEX.txt modtool.py
@@ -52,8 +53,13 @@ decomp:
 	python3 -I modtool.py decompile $(F)
 
 # copy + decompile a function into decompiled/: make decompc F=CameraController_Update
-decompc:
+fn_c:
 	python3 -I modtool.py decompile $(F) decompiled
+
+# add safe param-name placeholders (wasm-signature-based) to src/PARAMS.txt
+# usage: make params F=CameraController_Update   (or F="49429 3419", or --all-named)
+params:
+	python3 -I modtool.py params $(F)
 
 check: $(OUT) $(ORIG)
 	cmp $(OUT) $(ORIG) && echo "identical to original"
@@ -105,4 +111,4 @@ download:
 		cp Build/ThePixelsAreAlive.wasm orig/ThePixelsAreAlive.wasm; \
 	fi
 
-.PHONY: all split fn names decomp decompc check clean git FORCE run download
+.PHONY: all split fn names params decomp decompc check clean git FORCE run download

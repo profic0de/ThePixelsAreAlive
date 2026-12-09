@@ -20,6 +20,9 @@ def index():
     return [(name, int(a), int(b)) for name, a, b in rows]
 
 
+PARAM_NAMES = SRC / "PARAMS.txt"
+
+
 def load_names():
     if not FNAMES.exists():
         return [], {}
@@ -31,6 +34,35 @@ def load_names():
                 sys.exit(f"duplicate function name in {FNAMES}: {name}")
             by_name[name] = i
     return names, by_name
+
+
+def load_param_names():
+    # Format: funcIndex|name1,name2,...  or FuncName|name1,name2,...
+    # Lines starting with # are ignored. Empty names keep default (a0/a1/...).
+    out = {}
+    if not PARAM_NAMES.exists():
+        return out
+    _, by_name = load_names()
+    for raw in PARAM_NAMES.open():
+        line = raw.rstrip("\n")
+        if not line or line.lstrip().startswith('#'):
+            continue
+        if '|' not in line:
+            continue
+        left, right = line.split('|', 1)
+        left = left.strip()
+        if not left:
+            continue
+        if left.isdigit():
+            n = int(left)
+        elif left in by_name:
+            n = by_name[left]
+        else:
+            continue
+        names = [p.strip() for p in right.split(',')]
+        names = [re.sub(r'[^A-Za-z0-9_]', '_', p) or '' for p in names]
+        out[n] = names
+    return out
 
 
 def resolve(token):
@@ -451,11 +483,29 @@ def _wat_to_c(lines, func_index, name):
         else:
             break
 
+
+
+    param_name_map = load_param_names().get(func_index, [])
+    auto_names = _safe_param_placeholders(func_index, params)
+
     def ctype(t):
         return {'i32': 'int', 'i64': 'long long', 'f32': 'float', 'f64': 'double'}.get(t, t)
 
+    def pname(i):
+        # manual override from PARAMS.txt wins
+        if i < len(param_name_map) and param_name_map[i]:
+            nm = re.sub(r'[^A-Za-z0-9_]', '_', str(param_name_map[i]))
+            if nm:
+                if not re.match(r'^[A-Za-z_]', nm):
+                    nm = 'p_' + nm
+                return nm
+        # safe structural default (self/method only when proven)
+        if i < len(auto_names) and auto_names[i]:
+            return auto_names[i]
+        return f'a{i}'
+
     def lname(i):
-        return f'a{i}' if i < len(params) else f'v{i}'
+        return pname(i) if i < len(params) else f'v{i}'
 
     def lref(tok):
         if isinstance(tok, int) or (isinstance(tok, str) and tok.isdigit()):
@@ -520,10 +570,10 @@ def _wat_to_c(lines, func_index, name):
 
     out = []
     ret = ctype(result[0]) if len(result) == 1 else ('void' if not result else 'void /*multi-value*/')
-    param_decls = ', '.join(f'{ctype(t)} {lname(i)}' for i, t in enumerate(params)) or 'void'
+    param_decls = ', '.join(f'{ctype(t)} {pname(i)}' for i, t in enumerate(params)) or 'void'
     safe = name if name else str(func_index)
     sym = name if name else str(func_index)
-    call_args = ', '.join(lname(i) for i in range(len(params)))
+    call_args = ', '.join(pname(i) for i in range(len(params)))
     ret_kw = 'return ' if ret != 'void' else ''
 
 
@@ -972,8 +1022,46 @@ def _wat_to_c(lines, func_index, name):
     out.append('// }')
     return '\n'.join(out) + '\n'
 
+def _ensure_param_placeholders(func_index, quiet=True):
+    # Safely add a wasm-signature-based placeholder entry to PARAMS.txt if missing.
+    # Never overwrites existing/manual names.
+    n = func_index
+    nm = fname(n)
+    existing = load_param_names()
+    if n in existing:
+        return False
+    # also check by name key
+    if PARAM_NAMES.exists():
+        for raw in PARAM_NAMES.open():
+            line = raw.rstrip('\n')
+            if not line or line.lstrip().startswith('#') or '|' not in line:
+                continue
+            left = line.split('|', 1)[0].strip()
+            if left == nm or left == str(n):
+                return False
+    ptypes = _wasm_func_param_types(n)
+    if ptypes is None or len(ptypes) == 0:
+        return False
+    if not PARAM_NAMES.exists():
+        PARAM_NAMES.write_text(
+            '# Parameter name overrides for decompiler output.\n'
+            '# Format: funcIndex|param1,param2,...  or FuncName|param1,param2,...\n'
+            '# Safe generation: param COUNTS come from WASM signatures (ground truth).\n'
+            '# Rename a0/a1/... manually when you know the meaning (exposed params only).\n'
+        )
+    key = nm if nm and nm != f'f{n}' else str(n)
+    entry = f'{key}|' + ','.join(_safe_param_placeholders(n, ptypes)) + '\n'
+    with PARAM_NAMES.open('a') as f:
+        f.write(entry)
+    if not quiet:
+        print(f'added param placeholders for {key} to {PARAM_NAMES}')
+    return True
+
+
 def decompile(token, outdir=None):
     n = resolve(token)
+    # ensure PARAMS.txt has a safe placeholder entry for this function (if missing)
+    _ensure_param_placeholders(n, quiet=True)
     lines = func_text(n)
     name = fname(n)
     if outdir is None:
@@ -989,6 +1077,335 @@ def decompile(token, outdir=None):
     wat_path.write_text("".join(lines))
     c_path.write_text(_wat_to_c(lines, n, name))
     return c_path, wat_path
+
+
+def _wasm_func_param_types(func_index):
+    # Return wasm param types for a defined function index.
+    import struct
+    d = Path('Build/ThePixelsAreAlive.wasm').read_bytes()
+    def leb(p):
+        n = 0; sh = 0
+        while True:
+            b = d[p]; p += 1; n |= (b & 0x7f) << sh; sh += 7
+            if not (b & 0x80):
+                return n, p
+    p = 8; secs = []
+    while p < len(d):
+        sid = d[p]; p += 1; n, p2 = leb(p); secs.append((sid, p2, n)); p = p2 + n
+    types = []
+    func_type_idx = []
+    imports_count = 0
+    for sid, st, n in secs:
+        if sid == 1:
+            q = st; cnt, q = leb(q)
+            for _ in range(cnt):
+                assert d[q] == 0x60; q += 1
+                pc, q = leb(q); params = list(d[q:q+pc]); q += pc
+                rc, q = leb(q); _rets = list(d[q:q+rc]); q += rc
+                types.append(params)
+        elif sid == 2:
+            q = st; cnt, q = leb(q)
+            for _ in range(cnt):
+                ml, q = leb(q); q += ml
+                fl, q = leb(q); q += fl
+                kind = d[q]; q += 1
+                if kind == 0:
+                    _tidx, q = leb(q); imports_count += 1
+                elif kind == 1:
+                    _ref = d[q]; q += 1
+                    flags = d[q]; q += 1
+                    _mn, q = leb(q)
+                    if flags & 1: _mx, q = leb(q)
+                elif kind == 2:
+                    flags = d[q]; q += 1
+                    _mn, q = leb(q)
+                    if flags & 1: _mx, q = leb(q)
+                elif kind == 3:
+                    _vt = d[q]; q += 1; _mut = d[q]; q += 1
+        elif sid == 3:
+            q = st; cnt, q = leb(q)
+            for _ in range(cnt):
+                tidx, q = leb(q); func_type_idx.append(tidx)
+    i = func_index - imports_count
+    if i < 0 or i >= len(func_type_idx):
+        return None
+    t = types[func_type_idx[i]]
+    code = {0x7f:'i32',0x7e:'i64',0x7d:'f32',0x7c:'f64'}
+    return [code.get(x, hex(x)) for x in t]
+
+
+def _load_defined_param_types():
+    # func_index -> [wasm param types] for defined wasm functions (fast, one pass).
+    d = Path('Build/ThePixelsAreAlive.wasm').read_bytes()
+    def leb(p):
+        n = 0; sh = 0
+        while True:
+            b = d[p]; p += 1; n |= (b & 0x7f) << sh; sh += 7
+            if not (b & 0x80):
+                return n, p
+    p = 8; secs = []
+    while p < len(d):
+        sid = d[p]; p += 1; n, p2 = leb(p); secs.append((sid, p2, n)); p = p2 + n
+    types = []
+    func_type_idx = []
+    imports_count = 0
+    for sid, st, n in secs:
+        if sid == 1:
+            q = st; cnt, q = leb(q)
+            for _ in range(cnt):
+                assert d[q] == 0x60; q += 1
+                pc, q = leb(q); params = list(d[q:q+pc]); q += pc
+                rc, q = leb(q); _rets = list(d[q:q+rc]); q += rc
+                types.append(params)
+        elif sid == 2:
+            q = st; cnt, q = leb(q)
+            for _ in range(cnt):
+                ml, q = leb(q); q += ml
+                fl, q = leb(q); q += fl
+                kind = d[q]; q += 1
+                if kind == 0:
+                    _tidx, q = leb(q); imports_count += 1
+                elif kind == 1:
+                    _ref = d[q]; q += 1
+                    flags = d[q]; q += 1
+                    _mn, q = leb(q)
+                    if flags & 1: _mx, q = leb(q)
+                elif kind == 2:
+                    flags = d[q]; q += 1
+                    _mn, q = leb(q)
+                    if flags & 1: _mx, q = leb(q)
+                elif kind == 3:
+                    _vt = d[q]; q += 1; _mut = d[q]; q += 1
+        elif sid == 3:
+            q = st; cnt, q = leb(q)
+            for _ in range(cnt):
+                tidx, q = leb(q); func_type_idx.append(tidx)
+    code = {0x7f:'i32',0x7e:'i64',0x7d:'f32',0x7c:'f64'}
+    out = {}
+    for i, tidx in enumerate(func_type_idx):
+        t = types[tidx] if tidx < len(types) else []
+        out[imports_count + i] = [code.get(x, hex(x)) for x in t]
+    return out
+
+
+def _load_il2cpp_method_meta():
+    # wasm_func_index -> {'is_static': bool, 'decl_param_count': int}
+    # Best-effort structural metadata from IL2CPP. Only used when counts match wasm sig.
+    import struct
+    cache = getattr(_load_il2cpp_method_meta, 'cache', None)
+    if cache is not None:
+        return cache
+    out = {}
+    data_path = Path('Build/ThePixelsAreAlive.data')
+    wasm_path = Path('Build/ThePixelsAreAlive.wasm')
+    if not data_path.exists() or not wasm_path.exists():
+        _load_il2cpp_method_meta.cache = out
+        return out
+    d = wasm_path.read_bytes()
+    def leb(p):
+        n = 0; sh = 0
+        while True:
+            b = d[p]; p += 1; n |= (b & 0x7f) << sh; sh += 7
+            if not (b & 0x80):
+                return n, p
+    p = 8; secs = []
+    while p < len(d):
+        sid = d[p]; p += 1; n, p2 = leb(p); secs.append((sid, p2, n)); p = p2 + n
+    table = []
+    mem = bytearray(4_100_000)
+    for sid, st, n in secs:
+        if sid == 9:
+            q = st; _cnt, q = leb(q); flags, q = leb(q); _op = d[q]; q += 1; _off, q = leb(q); q += 1; vc, q = leb(q)
+            for _ in range(vc):
+                v, q = leb(q); table.append(v)
+        elif sid == 11:
+            q = st; c, q = leb(q)
+            for _ in range(c):
+                flags, q = leb(q)
+                if flags in (0, 2):
+                    if flags == 2:
+                        _mi, q = leb(q)
+                    _op = d[q]; q += 1; off2, q = leb(q); q += 1
+                else:
+                    off2 = None
+                ln, q = leb(q)
+                if off2 is not None:
+                    mem[off2:off2 + ln] = d[q:q + ln]
+                q += ln
+    data = data_path.read_bytes()
+    mpos = data.find(b'\xaf\x1b\xb1\xfa')
+    if mpos < 0:
+        _load_il2cpp_method_meta.cache = out
+        return out
+    md = data[mpos:]
+    io, ic = struct.unpack_from('<II', md, 42 * 4)
+    mo, mc = struct.unpack_from('<II', md, 48)
+    # method def: 36 bytes (v31-ish in this build). paramCount is u16 at +34, flags u16 at +28.
+    method_count = mc // 36
+    method_defs = []
+    for mi in range(method_count):
+        base = mo + mi * 36
+        flags = struct.unpack_from('<H', md, base + 28)[0]
+        paramCount = struct.unpack_from('<H', md, base + 34)[0]
+        is_static = (flags & 0x10) != 0
+        method_defs.append((is_static, paramCount))
+    so, sc = struct.unpack_from('<II', md, 24)
+    sd = md[so:so + sc]
+    def s(i):
+        if i < 0 or i >= len(sd): return ''
+        e = sd.find(b'\0', i)
+        return sd[i:e].decode('utf8', 'replace') if e >= 0 else ''
+    mods = {}
+    for m in re.finditer(rb'[A-Za-z0-9_.\-]+\.dll\x00', mem):
+        addr = m.start(); name = m.group()[:-1].decode()
+        ptr = struct.pack('<I', addr); r = mem.find(ptr)
+        if r >= 0:
+            vals = struct.unpack_from('<17I', mem, r)
+            if vals[0] == addr and 0 < vals[1] < 200000 and vals[2] < len(mem):
+                mods.setdefault(name, []).append((r, vals))
+    cum = 0
+    table_off = 1
+    func_by_table = {table_off + i: v for i, v in enumerate(table)}
+    for k in range(ic // 40):
+        vals = struct.unpack_from('<10I', md, io + k * 40)
+        name = s(vals[0])
+        mm = mods.get(name)
+        if not mm: continue
+        _r, mv = mm[0]; cnt = mv[1]; ptr = mv[2]
+        ptrs = struct.unpack_from('<%dI' % cnt, mem, ptr)
+        for local_i, table_idx in enumerate(ptrs):
+            g = cum + local_i
+            if g < len(method_defs):
+                is_static, paramCount = method_defs[g]
+                if table_idx != 0:
+                    wasm_func = func_by_table.get(table_idx)
+                    if wasm_func is not None and wasm_func not in out:
+                        out[wasm_func] = {'is_static': is_static, 'decl_param_count': paramCount}
+        cum += cnt
+    _load_il2cpp_method_meta.cache = out
+    return out
+
+
+def _safe_param_placeholders(func_index, param_types):
+    # Safe structural names only (no semantic guessing).
+    # 100%-precision policy: only name self/method when IL2CPP metadata count+staticness
+    # exactly matches the wasm signature. Otherwise keep aN placeholders.
+    n = len(param_types)
+    names = [f'a{i}' for i in range(n)]
+    if n == 0:
+        return names
+    meta = _load_il2cpp_method_meta().get(func_index)
+    if not meta:
+        return names
+    is_static = meta['is_static']
+    decl = meta['decl_param_count']
+    expected = decl + (0 if is_static else 1) + 1  # +self? +hidden method
+    if n == expected:
+        if not is_static:
+            names[0] = 'self'
+        names[-1] = 'method'
+    return names
+
+
+def gen_params_template(tokens=None):
+    # Safe generator: uses WASM signatures (ground truth for param count/types).
+    # It does NOT guess semantic names from IL2CPP metadata because metadata param mapping
+    # is unreliable/misaligned in this build. Existing manual names are preserved.
+    existing = {}
+    lines = []
+    if PARAM_NAMES.exists():
+        lines = PARAM_NAMES.read_text().splitlines()
+        for raw in lines:
+            line = raw.rstrip('\n')
+            if not line or line.lstrip().startswith('#') or '|' not in line:
+                continue
+            left, right = line.split('|', 1)
+            existing[left.strip()] = right
+    else:
+        lines = [
+            '# Parameter name overrides for decompiler output.',
+            '# Format: funcIndex|param1,param2,...  or FuncName|param1,param2,...',
+            '# Empty entries keep defaults (a0/a1/...).',
+            '#',
+            '# Safe generation: param COUNTS come from WASM signatures (ground truth).',
+            '# Semantic names are NOT auto-guessed from IL2CPP metadata because that mapping is unreliable in this build.',
+            '# Rename a0/a1/... manually when you know the meaning (exposed params only).',
+            '# Generate entries: python3 modtool.py params              (all named funcs, safe placeholders)',
+            '#                   python3 modtool.py params 49429 CameraController_Update  (specific funcs)',
+            '#                   python3 modtool.py params --all-named   (same as default)',
+            '#',
+            '# Examples:',
+            '# CameraController_Update|self,method',
+            '# Tilemap_SetTile|self,position,tile,method',
+        ]
+
+    targets = []
+    all_named = False
+    if tokens:
+        # explicit targets only unless --all-named
+        for tok in tokens:
+            if tok == '--all-named':
+                all_named = True
+                continue
+            n = resolve(tok)
+            targets.append((n, fname(n)))
+    else:
+        # Default: only upgrade existing placeholder entries (fast) + keep manual names.
+        # Use --all-named or explicit func args to add missing entries.
+        for raw in lines:
+            line = raw.rstrip('\n')
+            if not line or line.lstrip().startswith('#') or '|' not in line:
+                continue
+            left, right = line.split('|', 1)
+            left = left.strip()
+            vals = [p.strip() for p in right.split(',')]
+            if vals and all((p == '' or re.fullmatch(r'a\d+', p)) for p in vals):
+                if left.isdigit():
+                    n = int(left); targets.append((n, fname(n)))
+                else:
+                    try:
+                        n = resolve(left); targets.append((n, left))
+                    except SystemExit:
+                        pass
+
+    if all_named:
+        names, _ = load_names()
+        for i, nm in enumerate(names):
+            if nm:
+                targets.append((i, nm))
+
+    sigs_all = _load_defined_param_types() if targets else {}
+    added = 0
+    for n, nm in targets:
+        ptypes = sigs_all.get(n)
+        if ptypes is None:
+            ptypes = _wasm_func_param_types(n)
+        if ptypes is None or len(ptypes) == 0:
+            continue
+        key = nm if nm and nm != f'f{n}' else str(n)
+        placeholders = _safe_param_placeholders(n, ptypes)
+        new_val = ','.join(placeholders)
+
+        existing_key = key if key in existing else (str(n) if str(n) in existing else None)
+        if existing_key is not None:
+            cur = [p.strip() for p in existing[existing_key].split(',')] if existing[existing_key] != '' else []
+            is_default = len(cur) == len(placeholders) and all((p == '' or re.fullmatch(r'a\d+', p)) for p in cur)
+            if is_default and cur != placeholders:
+                for i, raw in enumerate(lines):
+                    if raw.startswith(existing_key + '|'):
+                        lines[i] = existing_key + '|' + new_val
+                        break
+                existing[existing_key] = new_val
+                added += 1
+            continue
+
+        entry = f'{key}|{new_val}'
+        lines.append(entry)
+        existing[key] = new_val
+        added += 1
+
+    PARAM_NAMES.write_text('\n'.join(lines) + '\n')
+    print(f'wrote {PARAM_NAMES} (+{added} new entries, wasm-signature-based; existing entries preserved)')
 
 
 def gen_names():
@@ -1134,6 +1551,8 @@ elif len(sys.argv) == 3 and sys.argv[1] == "build":
     build(sys.argv[2])
 elif len(sys.argv) == 2 and sys.argv[1] == "names":
     gen_names()
+elif sys.argv[1] == "params":
+    gen_params_template(sys.argv[2:] if len(sys.argv) > 2 else None)
 elif len(sys.argv) == 3 and sys.argv[1] == "decompile":
     decompile(sys.argv[2])
 elif len(sys.argv) == 4 and sys.argv[1] == "decompile":
@@ -1143,4 +1562,4 @@ elif len(sys.argv) == 4 and sys.argv[1] == "decompile":
         print(f"wrote {c_path}")
         print(f"wrote {wat_path}")
 else:
-    sys.exit("usage: modtool.py extract <func|name> | cbuild | build <out.wat> | names | decompile <func|name>")
+    sys.exit("usage: modtool.py extract <func|name> | cbuild | build <out.wat> | names | params | decompile <func|name> [outdir]")
