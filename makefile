@@ -54,9 +54,10 @@ fn:
 decomp:
 	python3 -I modtool.py decompile $(F)
 
-# copy + decompile a function into decompiled/: make decompc F=CameraController_Update
 fn_c:
 	python3 -I modtool.py decompile $(F) decompiled
+	cd decompiled && ls | grep ".wat" | grep $(F) | xargs rm -rf
+	cd decompiled && ls | grep ".c" | grep $(F) | xargs python ../rename.py f$(F).c 2>/dev/null
 
 # add safe param-name placeholders (wasm-signature-based) to src/PARAMS.txt
 # usage: make params F=CameraController_Update   (or F="49429 3419", or --all-named)
