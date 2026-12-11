@@ -18,7 +18,7 @@ void f9456(int self, int a, int b) {
     s[--i] = 't';
     s[--i] = 'u';
     s[--i] = 'b';
-    log(&s[i]);
+    // log(&s[i]);
     orig9456(self, a, b);
 }
 #endif
